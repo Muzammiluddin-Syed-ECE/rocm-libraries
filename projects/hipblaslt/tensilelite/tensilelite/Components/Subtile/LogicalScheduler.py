@@ -335,9 +335,6 @@ class SchedulerConfig:
     # when every A/B tile is read in a single half; any other schedule keeps
     # the uniform epoch cohorts.
     halfDisjointLds: bool = False
-    # TENSILE_MXFP8_RING=1: place the half-disjoint main loop's loads and reads by
-    # the ring targets (RingPlacement), where LogicalScheduler.ringSkipReason allows.
-    ringPlacement: bool = False
     # Buffer loads one GR atom issues, per tensor.  A tensor missing here
     # issues one load per atom.
     grLoadsPerAtom: Dict[str, int] = field(default_factory=dict)
@@ -1034,33 +1031,12 @@ class LogicalScheduler:
         # (tensor, atom tile start) -> half its GR issues in, or None when the
         # body keeps the uniform epoch cohorts.  Set by place_LRs.
         self._halfLoadHalf: Optional[Dict[Tuple[str, int], int]] = None
-        # MAINLOOP label -> (RING_LADDER rung, why the rung before failed) per half.
+        # MAINLOOP label -> (RING_LADDER rung, why the rungs before failed) per half.
         self._ringSteps: Dict[str, List[Tuple[int, str]]] = {}
 
     @property
     def halfDisjoint(self) -> bool:
         return self._halfLoadHalf is not None
-
-    @property
-    def ringPlacement(self) -> bool:
-        """Whether the main loop takes the ring targets (ringSkipReason is None)."""
-        return self.ringSkipReason() is None
-
-    def ringSkipReason(self) -> Optional[str]:
-        """Why the ring placement does not apply, or None when it does.
-
-        Every half-disjoint dual-period body takes the ring, whatever its
-        partition grid: a half the placer cannot fit under one rung of
-        RING_LADDER moves on to the next.
-        """
-        cfg = self.config
-        if not cfg.ringPlacement:
-            return "off"
-        if not self.halfDisjoint:
-            return "not half-disjoint"
-        if not (cfg.uniformPgrEpoch and cfg.dualPeriodScale):
-            return "not dual-period"
-        return None
 
     def ringHalfCounts(self) -> Tuple[List[int], List[int], List[int]]:
         """MFMAs, A/B buffer loads and A/B tile reads of each half of a half-disjoint body."""
@@ -5529,21 +5505,17 @@ class LogicalScheduler:
                 for em_list in partition_emitted
                 for em in em_list
                 if em.opType == "mfma")
-        # A half-disjoint main loop schedules all cells of a half with more
-        # than one partition together, so its loads and reads share the
-        # half's MFMA gaps.
+        # A half-disjoint main loop schedules all cells of a half together on
+        # the ring, so its loads and reads share the half's MFMA gaps.
         half_cells = {}
-        ring = bool(schedule and label.startswith("MAINLOOP") and self.config.ringPlacement
-                    and self.ringSkipReason() is None)
-        if ring:
-            self._ringSteps[label] = []
         if (schedule and self.halfDisjoint and label.startswith("MAINLOOP")
                 and injectAfterPartition is None and injectBeforeSlot is None):
+            self._ringSteps[label] = []
             numP = len(emitted_3d)
             for half in (range(numP // 2), range(numP // 2, numP)):
                 cells = [(pi, k) for pi in half
                          for k in range(len(emitted_3d[pi]))]
-                if (len(half) > 1 or ring) and all(
+                if all(
                         any(em.opType == "mfma" for em in emitted_3d[pi][k])
                         for pi, k in cells):
                     for cell in cells:
@@ -5591,13 +5563,12 @@ class LogicalScheduler:
                         group_lists = [emitted_3d[gpi][gk] for gpi, gk in half_group]
                         partModule.add(instructionScheduleHalf(
                             group_lists,
-                            minGapDsReadToWait=minGapDsReadToWait,
                             earliestWriteShadow=write_floor,
                             mfmaBase=body_mfma_base,
                             scaleShadows=(
                                 shadow_entries if pi in shadow_tail else None),
                             cellComments=markers.items(),
-                            ring=ring, ringSteps=self._ringSteps.get(label)))
+                            ringSteps=self._ringSteps[label]))
                         body_mfma_base += sum(
                             len(em.instructions)
                             for group_list in group_lists
@@ -5788,7 +5759,7 @@ class LogicalScheduler:
         if label.startswith("NGLL") or label.startswith("NLL"):
             module = guardExitOverwriteReread(
                 module, getattr(self, "_earlyOverwriteVgprs", ()))
-        if ring:
+        if label in self._ringSteps:
             insertRingConsumerWaits(module)
         if (label.startswith("MAINLOOP")
                 and self.config.uniformPgrEpoch

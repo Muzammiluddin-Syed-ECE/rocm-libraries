@@ -6986,13 +6986,29 @@ class TestHalfDisjointHalf:
         marker.addComment0(text)
         return marker.items()[0]
 
-    def _half(self, cells, scaleShadows=None, crossCellReads=False):
+    def _half(self, cells, scaleShadows=None, rules=None):
         from tensilelite.Components.Subtile.InstructionScheduler import (
             _scheduleHalfDisjointHalf)
+        from tensilelite.Components.Subtile.RingPlacement import RING_LADDER
         return _scheduleHalfDisjointHalf(
-            cells, 4, {}, 0, scaleShadows,
-            [self._marker(f"cell {c}") for c in range(1, len(cells))],
-            crossCellReads)
+            cells, rules or RING_LADDER[0], {}, 0, scaleShadows,
+            [self._marker(f"cell {c}") for c in range(1, len(cells))])
+
+    def _ladder(self, monkeypatch, cells, scaleShadows=None):
+        """instructionScheduleHalf on cells: (scheduled, [(rung, why)])."""
+        from tensilelite.Components.Subtile import InstructionScheduler as IS
+        lists, shapes = [], {}
+        for modules, paths, preMfma, mfmas in cells:
+            emitted = modules + [EmittedModule(
+                moduleId=len(modules), instructions=list(mfmas), source=None)]
+            shapes[id(emitted)] = (len(modules), paths, preMfma)
+            lists.append(emitted)
+        monkeypatch.setattr(IS, "extractPathsFromBeforeDeps", lambda em: shapes[id(em)])
+        steps = []
+        scheduled = IS.instructionScheduleHalf(
+            lists, {}, 0, scaleShadows,
+            [self._marker(f"cell {c}") for c in range(1, len(cells))], steps)
+        return scheduled, steps
 
     @staticmethod
     def _read_into(register, comment):
@@ -7013,51 +7029,16 @@ class TestHalfDisjointHalf:
             self._mfmas(mfmas), preMfma=[self._fence("fence 1")])
         return [first, second]
 
-    def test_plan_gives_each_memory_op_its_own_gap(self):
-        from tensilelite.Components.Subtile.InstructionScheduler import (
-            _halfMemoryPlan)
-        eligible = list(range(1, 15))
-        reads, loads = _halfMemoryPlan(
-            eligible, [(list(range(1, 4)), 2), (list(range(8, 11)), 2)], 4)
-        flat = [gap for group in reads for gap in group] + loads
-        assert len(set(flat)) == len(flat) == 8
-        assert reads == [[1, 2], [8, 9]]
-        assert all(b - a >= 2 for a, b in zip(loads, loads[1:]))
-
-    def test_plan_doubles_reads_only_to_meet_a_deadline(self):
-        from tensilelite.Components.Subtile.InstructionScheduler import (
-            _halfMemoryPlan)
-        reads, loads = _halfMemoryPlan(list(range(1, 9)), [([1, 2], 3)], 2)
-        assert sorted(reads[0]) == [1, 1, 2]
-        assert not set(loads) & {1, 2}
-        assert _halfMemoryPlan(list(range(1, 9)), [([1], 3)], 0) is None
-        # More memory ops than gaps: the reads double up, the loads stay alone.
-        reads, loads = _halfMemoryPlan([1, 2, 3], [([1, 2, 3], 2)], 2)
-        assert len(set(loads)) == 2 and len(set(reads[0])) == 1
-        assert not set(loads) & set(reads[0])
-        assert _halfMemoryPlan([1, 2, 3], [([1, 2, 3], 3)], 1) is None
-
-    def test_half_too_dense_for_one_load_a_gap_is_left_to_its_cells(self):
-        assert self._half(self._twoCells(reads=2, loads=6, mfmas=3)) is None
-        assert self._half(self._twoCells(reads=2, loads=6, mfmas=3),
-                          crossCellReads=True) is None
-        assert self._half(self._twoCells(reads=2, loads=2)) is not None
-
-    def test_even_load_pacing_keeps_loads_out_of_the_tail(self):
-        from tensilelite.Components.Subtile.InstructionScheduler import (
-            _halfMemoryPlan)
-        eligible = list(range(10))
-        groups = [(list(range(5)), 4), (eligible, 2)]
-        _reads, late = _halfMemoryPlan(eligible, groups, 3)
-        assert min(late) >= 5
-        reads, loads = _halfMemoryPlan(eligible, groups, 3, evenLoads=True)
-        assert min(loads) < 5 and max(loads) - min(loads) >= 6
-        assert len(reads[0]) == 4 and max(reads[0]) <= 4
-        assert not set(loads) & {g for group in reads for g in group}
-        # Even pacing that would miss a deadline falls back to the reads' leftovers.
-        tight = [(list(range(5)), 7), (eligible, 2)]
-        assert (_halfMemoryPlan(eligible, tight, 3, evenLoads=True)
-                == _halfMemoryPlan(eligible, tight, 3))
+    def test_half_too_dense_for_the_first_rung_climbs_the_ladder(self, monkeypatch):
+        from tensilelite.Components.Subtile.RingPlacement import RingInfeasible
+        with pytest.raises(RingInfeasible):
+            self._half(self._twoCells(reads=2, loads=6, mfmas=3))
+        scheduled, steps = self._ladder(monkeypatch, self._twoCells(reads=2, loads=6, mfmas=3))
+        (step, why), = steps
+        assert step > 0 and why.count(" | ") == step - 1
+        assert str(scheduled).count("A MT=n+2") == 12
+        _scheduled, steps = self._ladder(monkeypatch, self._twoCells(reads=2, loads=2))
+        assert steps == [(0, "")]
 
     def test_half_spreads_reads_and_loads_one_per_gap(self):
         scheduled = self._half(self._twoCells(reads=2, loads=2))
@@ -7075,69 +7056,43 @@ class TestHalfDisjointHalf:
         assert any(g < 7 for g in loadGaps) and any(g > 7 for g in loadGaps)
 
     def test_half_leaves_the_scale_refresh_gap_to_the_refresh(self):
-        # Without the refresh the cross-cell plan puts a load in gap 10,
-        # the WAR floor of a scale last read by MFMA 2.
-        for crossCellReads in (False, True):
-            shadows = [TestC1ScaleShadowReads._entry(17, "SA", 2, 0)]
-            scheduled = self._half(self._twoCells(reads=2, loads=2),
-                                   scaleShadows=shadows,
-                                   crossCellReads=crossCellReads)
-            assert scheduled is not None
-            _prefix, gaps = self._gaps(scheduled)
-            assert not any(c.startswith(("B MT=n tile", "A MT=n+2")) for c in gaps[10])
-            assert sum(c.startswith("A MT=n+2") for gap in gaps for c in gap) == 4
-            assert not shadows
+        # Without the refresh a load takes gap 10, the WAR floor of a scale
+        # last read by MFMA 2.
+        shadows = [TestC1ScaleShadowReads._entry(17, "SA", 2, 0)]
+        scheduled = self._half(self._twoCells(reads=2, loads=2), scaleShadows=shadows)
+        _prefix, gaps = self._gaps(scheduled)
+        assert not any(c.startswith(("B MT=n tile", "A MT=n+2")) for c in gaps[10])
+        assert sum(c.startswith("A MT=n+2") for gap in gaps for c in gap) == 4
+        assert not shadows
 
-    def test_dense_half_reserves_a_refresh_gap_only_with_one_to_spare(self):
+    def test_dense_half_reserves_a_refresh_gap_only_with_one_to_spare(self, monkeypatch):
         memory = lambda gap: [c for c in gap if c.startswith(("B MT=n tile", "A MT=n+2"))]
-        for crossCellReads in (False, True):
-            # Two loads and two reads a cell leave the half gaps to spare:
-            # the refresh keeps gap 1, its WAR floor.
-            shadows = [TestC1ScaleShadowReads._entry(17, "SA", -8, 0)]
-            sparse = self._half(self._twoCells(reads=2, loads=2), scaleShadows=shadows,
-                                crossCellReads=crossCellReads)
-            _prefix, gaps = self._gaps(sparse)
-            assert not memory(gaps[1]) and not shadows
-            # Five loads and four reads a cell have none: the refresh takes
-            # the fence gap of cell 1, which no load can take, and the reads
-            # and loads keep the plan they have without it.
-            dense = lambda shadows: self._gaps(self._half(
-                self._twoCells(reads=4, loads=5), scaleShadows=shadows,
-                crossCellReads=crossCellReads))[1]
-            shadows = [TestC1ScaleShadowReads._entry(17, "SA", -8, 0)]
-            assert list(map(memory, dense(shadows))) == list(map(memory, dense(None)))
-            assert not shadows
-            # Past the fence every gap could take a load, so the refresh
-            # keeps its floor, gap 10, rather than share a gap with a load.
-            shadows = [TestC1ScaleShadowReads._entry(17, "SA", 2, 0)]
-            gaps = dense(shadows)
-            assert not memory(gaps[10]) and not shadows
-            assert sum(c.startswith("A MT=n+2") for gap in gaps for c in gap) == 10
+        # Two loads and two reads a cell leave the half gaps to spare: the
+        # refresh keeps gap 1, its WAR floor.
+        shadows = [TestC1ScaleShadowReads._entry(17, "SA", -8, 0)]
+        _prefix, gaps = self._gaps(self._half(self._twoCells(reads=2, loads=2),
+                                              scaleShadows=shadows))
+        assert not memory(gaps[1]) and not shadows
+        # Five loads and four reads a cell have none: the refresh takes the
+        # fence gap of cell 1, which no load can take, and the reads and
+        # loads keep the plan they have without it.
+        dense = lambda shadows: self._gaps(self._ladder(
+            monkeypatch, self._twoCells(reads=4, loads=5), shadows)[0])[1]
+        shadows = [TestC1ScaleShadowReads._entry(17, "SA", -8, 0)]
+        assert list(map(memory, dense(shadows))) == list(map(memory, dense(None)))
+        assert not shadows
 
     def test_later_cell_fence_stays_alone_before_its_first_mfma(self):
         scheduled = self._half(self._twoCells(reads=2, loads=2))
         _prefix, gaps = self._gaps(scheduled)
         assert [c for c in gaps[7] if c] == ["fence 1"]
         where = {c: i for i, gap in enumerate(gaps) for c in gap}
-        # Reads stay in their own cell, minGap MFMAs ahead of the next fence.
-        for tile in range(2):
-            assert 1 <= where[f"B MT=n tile={tile} K=0 read=0"] <= 7 - 4
-            assert 8 <= where[f"B MT=n tile={8 + tile} K=0 read=0"]
+        # Reads stay the fence lead ahead of every fence they cross.
+        for tile in (0, 1, 8, 9):
+            gap = where[f"B MT=n tile={tile} K=0 read=0"]
+            assert gap <= 7 - 4 or gap >= 8
         text = str(scheduled)
         assert text.index("cell 1") < text.index("fence 1")
-
-    def test_dense_half_keeps_each_cells_reads(self):
-        from tensilelite.Components.Subtile.InstructionScheduler import (
-            _scheduleHalfDisjointCell)
-        cells = self._twoCells(reads=6, loads=2, mfmas=6)
-        scheduled = self._half(cells)
-        assert scheduled is not None
-        _prefix, gaps = self._gaps(scheduled)
-        alone = _scheduleHalfDisjointCell(*self._twoCells(6, 2, 6)[0], 4, {}, 0)
-        _p, aloneGaps = self._gaps(alone)
-        reads = lambda gs: [[c for c in g if c.startswith("B MT=n tile")] for g in gs]
-        assert reads(gaps)[:5] == reads(aloneGaps)[:5]
-        assert sum(map(len, reads(gaps)[:5])) == 6
 
     def test_issue_excess_follows_the_measured_weights(self):
         from rocisa.instruction import SBarrier
@@ -7154,29 +7109,6 @@ class TestHalfDisjointHalf:
         assert _issueExcess([load] * 5) == 0
         assert _issueExcess([load] * 6) == 23
 
-    def test_half_is_kept_only_when_no_costlier_than_its_cells(self, monkeypatch):
-        import tensilelite.Components.Subtile.InstructionScheduler as IS
-        cells = self._twoCells(reads=6, loads=3, mfmas=6)
-        emittedLists, orders = [], {}
-        for modules, paths, preMfma, mfmas in cells:
-            emitted = modules + [EmittedModule(
-                moduleId=len(modules), instructions=list(mfmas), source=None)]
-            orders[id(emitted)] = (len(modules), paths, preMfma)
-            emittedLists.append(emitted)
-        monkeypatch.setattr(
-            IS, "extractPathsFromBeforeDeps", lambda emitted: orders[id(emitted)])
-        markers = [self._marker("cell 1")]
-        joint = self._half(self._twoCells(reads=6, loads=3, mfmas=6))
-        cellwise = IS.Module()
-        for c, cell in enumerate(self._twoCells(reads=6, loads=3, mfmas=6)):
-            if c:
-                cellwise.add(self._marker("cell 1"))
-            cellwise.add(IS._scheduleHalfDisjointCell(*cell, 4, {}, 6 * c))
-        chosen = IS.instructionScheduleHalf(emittedLists, 4, {}, 0, None, markers)
-        costs = [IS._issueExcess(IS._moduleGaps(m)) for m in (joint, cellwise, chosen)]
-        assert costs[2] <= min(costs[:2]), costs
-        assert str(chosen).count("A MT=n+2") == 6
-
     def test_issue_excess_charges_the_measured_stalls(self):
         from rocisa.instruction import SBarrier
         from tensilelite.Components.Subtile.InstructionScheduler import (
@@ -7189,33 +7121,6 @@ class TestHalfDisjointHalf:
         assert _issueExcess([load] * 5) == 0
         assert _issueExcess([load] * 6) == 23
         assert _issueExcess([load + read * 2]) == 1
-
-    def test_half_costs_no_more_than_its_cells_alone(self, monkeypatch):
-        from rocisa.code import Module
-        from tensilelite.Components.Subtile import InstructionScheduler as IS
-        for reads, loads, mfmas in ((2, 2, 8), (6, 2, 6), (6, 4, 4)):
-            def emittedLists():
-                lists = []
-                for modules, paths, preMfma, cellMfmas in self._twoCells(
-                        reads, loads, mfmas):
-                    holder = EmittedModule(
-                        moduleId=len(modules), instructions=list(cellMfmas))
-                    lists.append((modules + [holder], paths, preMfma))
-                return lists
-            cells = emittedLists()
-            shapes = {id(c[0]): (len(c[0]) - 1, c[1], c[2]) for c in cells}
-            monkeypatch.setattr(
-                IS, "extractPathsFromBeforeDeps", lambda em: shapes[id(em)])
-            markers = [self._marker("cell 1")]
-            half = IS.instructionScheduleHalf(
-                [c[0] for c in cells], 4, {}, 0, None, markers)
-            alone = Module()
-            for c, (modules, paths, preMfma) in enumerate(emittedLists()):
-                alone.add(IS._scheduleHalfDisjointCell(
-                    modules[:-1], paths, preMfma, modules[-1].instructions,
-                    4, {}, c * mfmas))
-            cost = lambda m: IS._issueExcess(IS._moduleGaps(m))
-            assert cost(half) <= cost(alone), (reads, loads, mfmas)
 
     def test_cross_cell_floor_follows_the_last_reader_ahead_of_the_cell(self):
         from rocisa.container import vgpr
@@ -7239,11 +7144,16 @@ class TestHalfDisjointHalf:
         assert _crossCellReadFloors([scale], mfmas, 4, 8, 1) == [4]
 
     def test_cross_cell_reads_take_earlier_gaps_ahead_of_the_fence(self):
-        scheduled = self._half(self._twoCells(reads=2, loads=1), crossCellReads=True)
+        # Ten reads in cell 1 overflow its own read gaps 8-11.
+        first = self._cell([self._opener(), [self._load(0)]], self._mfmas(8))
+        second = self._cell(
+            [[self._data_read(8 + t) for t in range(10)], [self._load(8)]],
+            self._mfmas(8), preMfma=[self._fence("fence 1")])
+        scheduled = self._half([first, second])
         assert scheduled is not None
         _prefix, gaps = self._gaps(scheduled)
         where = {c: i for i, gap in enumerate(gaps) for c in gap}
-        moved = [tile for tile in (8, 9)
+        moved = [tile for tile in range(8, 18)
                  if where[f"B MT=n tile={tile} K=0 read=0"] < 7]
         assert moved
         assert all(where[f"B MT=n tile={t} K=0 read=0"] <= 7 - 4 for t in moved)
@@ -7266,11 +7176,14 @@ class TestHalfDisjointHalf:
         assert run([0, 1, 0]) == 0
         assert run([0, 0]) == 0
 
-    def test_half_with_a_second_opener_is_left_to_the_cells(self):
+    def test_half_with_a_second_opener_does_not_fit(self, monkeypatch):
+        from tensilelite.Components.Subtile.RingPlacement import RingInfeasible
         cells = self._twoCells(reads=2, loads=2)
         second = self._cell(
             [self._opener() + [self._data_read(8)]], self._mfmas(8))
         assert self._half([cells[0], second]) is None
+        with pytest.raises(RingInfeasible, match="joint scheme"):
+            self._ladder(monkeypatch, [cells[0], second])
 
     def test_order_check_rejects_an_inversion_through_a_register(self):
         from rocisa.container import vgpr
@@ -7640,9 +7553,10 @@ class TestHalfDisjointClumping:
     def _scheduledFirstHalf(self, comments=True):
         from tensilelite.Components.Subtile.InstructionScheduler import (
             _scheduleHalfDisjointHalf)
+        from tensilelite.Components.Subtile.RingPlacement import RING_LADDER
         return _scheduleHalfDisjointHalf(
-            self._firstHalf(comments), 4, {}, 0, None,
-            [TestHalfDisjointHalf._marker("cell 1")], True)
+            self._firstHalf(comments), RING_LADDER[0], {}, 0, None,
+            [TestHalfDisjointHalf._marker("cell 1")])
 
     def _body(self):
         from tensilelite.Components.Subtile.InstructionScheduler import (
@@ -7922,18 +7836,50 @@ class TestRingPlacement:
                            reads=[RingRead(0, 9, 0, "r")], readBlocked={0})
         assert ringReadTargets(blocked, [])[0].target > 0 and not blocked.barrierRead
 
-    def test_loads_beyond_the_gaps_spread_two_to_a_gap(self):
+    def test_loads_beyond_the_gaps_spread_evenly(self):
         from collections import Counter
-        from tensilelite.Components.Subtile.RingPlacement import ringLoadTargets
+        from tensilelite.Components.Subtile.RingPlacement import (
+            RingInfeasible, ringLoadCap, ringLoadTargets)
         assert ringLoadTargets([1, 2, 3], 3) == [1, 2, 3]
-        targets = ringLoadTargets([1, 3, 5, 7], 6)
+        with pytest.raises(RingInfeasible):
+            ringLoadTargets([1, 3, 5, 7], 6)
+        targets = ringLoadTargets([1, 3, 5, 7], 6, None)
         assert len(targets) == 6 and targets == sorted(targets)
         assert set(targets) == {1, 3, 5, 7} and max(Counter(targets).values()) == 2
-        assert Counter(ringLoadTargets([1, 2], 4)) == {1: 2, 2: 2}
+        assert Counter(ringLoadTargets([1, 2], 4, 2)) == {1: 2, 2: 2}
+        # The even share past two to a gap.
+        assert max(Counter(ringLoadTargets([1, 2], 5, None)).values()) == 3
+        assert [ringLoadCap(None, n, 4) for n in (3, 8, 9)] == [2, 2, 3]
+        assert ringLoadCap(1, 9, 4) == 1
+
+    def test_load_gap_keeps_slots_for_its_loads(self):
+        from collections import Counter
+        from tensilelite.Components.Subtile.RingPlacement import (
+            RingHalf, RingRead, ringReadTargets)
+        # Six reads due by gap 2 over two load targets at four reads a gap:
+        # m0 takes the slot no read may and each load target keeps three
+        # slots for reads, so they split 3/3 rather than 4/2.
+        def half(readsPerGap):
+            return RingHalf(gaps=4, barrierGap=0, loadGaps=[1, 2], loadCount=2,
+                            reads=[RingRead(1, 2, c, f"r{c}") for c in range(6)],
+                            barrierRead=False, readsPerGap=readsPerGap)
+        reads = ringReadTargets(half(4), [1, 2])
+        assert Counter(read.target for read in reads) == {1: 3, 2: 3}
+        # The dense rung has no cap.
+        assert Counter(read.target for read in ringReadTargets(half(None), [1, 2])) == {1: 6}
+
+    def test_ladder_relaxes_reads_then_lead_then_loads(self):
+        from tensilelite.Components.Subtile.RingPlacement import RING_LADDER, RingRules
+        assert RING_LADDER[0] == RingRules(2, 6, 1)
+        assert [r.readsPerGap for r in RING_LADDER[:3]] == [2, 3, 4]
+        assert [r.lead for r in RING_LADDER[2:9]] == [6, 5, 4, 3, 2, 1, 0]
+        assert [r.fenceLead for r in RING_LADDER[2:9]] == [4, 4, 4, 3, 2, 1, 0]
+        assert [r.loadsPerGap for r in RING_LADDER] == [1] * 9 + [None, None]
+        assert [r.dense for r in RING_LADDER] == [False] * 10 + [True]
 
 
 class TestRingHalfSchedule:
-    """_scheduleHalfDisjointHalf(ring=True) on a sol-102-shaped half: P0 has 24 MFMAs,
+    """_scheduleHalfDisjointHalf on a sol-102-shaped half: P0 has 24 MFMAs,
     P1 16; P0 reads A3 for its own MFMAs 18-23 and B6-B9 for P1, P1 reads A4-A7 for the
     next half; nine loads."""
 
@@ -7979,11 +7925,12 @@ class TestRingHalfSchedule:
             preMfma=[self._fence("fence 1")])
         return [first, second]
 
-    def _schedule(self, cells, ring=True):
+    def _schedule(self, cells, rules=None):
         from tensilelite.Components.Subtile.InstructionScheduler import (
             _scheduleHalfDisjointHalf)
+        from tensilelite.Components.Subtile.RingPlacement import RING_LADDER
         return _scheduleHalfDisjointHalf(
-            cells, 4, {}, 0, None, [self._marker("cell 1")], True, ring)
+            cells, rules or RING_LADDER[0], {}, 0, None, [self._marker("cell 1")])
 
     def _where(self, scheduled):
         _prefix, gaps = self._gaps(scheduled)
@@ -8013,60 +7960,35 @@ class TestRingHalfSchedule:
         # P0's MFMA 23 is the last to read v148; gap g follows MFMA g.
         assert min(where[f"A{t}.{i}"] for t in range(4, 8) for i in range(2)) >= 24
 
-    def test_flag_off_keeps_todays_schedule(self):
-        def text(ring):
-            return str(self._schedule(self._cells(), ring=ring))
-        assert text(False) == text(False)
-        assert text(False) != text(True)
+    def test_shorter_lead_lets_reads_issue_later(self):
+        from tensilelite.Components.Subtile.RingPlacement import RingRules
+        _gaps, where = self._where(self._schedule(self._cells(), RingRules(2, 2, 1)))
+        assert max(where["A3.0"], where["A3.1"]) <= 18 - 2
+        assert max(where["B6.0"], where["B6.1"]) <= 24 - 2
 
 
-class TestRingGate:
-    """The ring placement applies to 2x2 partition grids with even halves."""
+class TestRingHalfCounts:
+    """Every half-disjoint body takes the ring; its half counts rank the walks."""
 
     @staticmethod
-    def _sched(m=8, n=10, ring=True, order="n-major", **kw):
+    def _sched(m=8, n=10, order="n-major", **kw):
         kw.setdefault("size_n", 6 if (m, n) == (8, 10) else None)
         cfg = TestHalfDisjointLds._cfg(m, n, grB=1, grSA=8, **kw)
         cfg.partitionOrder = order
         s = LogicalScheduler(cfg)
-        s.config.ringPlacement = ring
         s.build(stop_after=Pass.LR)
         return s
 
-    def test_sol102_geometry_applies(self):
-        assert self._sched().ringSkipReason() is None
-        assert self._sched().ringPlacement
-
-    def test_sol97_geometry_applies(self):
-        # 8x8 tiles, 4/4 x 4/4: 32 MFMAs and 8 loads per half.
-        assert self._sched(8, 8).ringSkipReason() is None
-
-    def test_sol101_applies_m_major_only(self):
-        # 10x8 tiles split 6/4 x 4/4: m-major halves (split along N) are 40/40.
-        assert self._sched(10, 8, size_m=6, order="m-major").ringSkipReason() is None
-        assert self._sched(10, 8, size_m=6).ringSkipReason() == "half MFMAs 48/32"
-        # 8x10 split 4/4 x 6/4 is the mirror case.
-        assert self._sched(order="m-major").ringSkipReason() == "half MFMAs 48/32"
-
-    def test_flag_off_or_other_geometry_skips(self):
-        assert self._sched(ring=False).ringSkipReason() == "off"
-        assert self._sched(half_disjoint=False).ringSkipReason() == "not half-disjoint"
-        # 10x8 n-major splits M 6/4: 48/32 MFMAs.
-        assert self._sched(10, 8, size_m=6).ringSkipReason() == "half MFMAs 48/32"
-
-    def test_short_or_load_heavy_even_halves_apply(self):
-        # 4x4 tiles: 8 MFMAs per half; 4x16 tiles, 2/2 x 8/8: 10 loads in each
-        # 32-MFMA half. Whether they place is for RingPlacement to find out.
-        assert self._sched(4, 4).ringSkipReason() is None
+    def test_uneven_and_load_heavy_halves_are_half_disjoint(self):
+        # 10x8 split 6/4 x 4/4: n-major halves are 48/32 MFMAs.
+        s = self._sched(10, 8, size_m=6)
+        assert s.halfDisjoint and s.ringHalfCounts()[0] == [48, 32]
+        assert self._sched(4, 4).halfDisjoint
+        # 4x16 tiles, 2/2 x 8/8: 10 loads in each 32-MFMA half.
         s = self._sched(4, 16)
-        assert s.ringSkipReason() is None
         mfmas, loads, _reads = s.ringHalfCounts()
         assert mfmas == [32, 32] and loads == [10, 10]
-
-    def test_more_loads_than_gaps_skips(self, monkeypatch):
-        s = self._sched()
-        monkeypatch.setattr(s, "ringHalfCounts", lambda: ([8, 8], [5, 9], [8, 8]))
-        assert s.ringSkipReason() == "9 loads in 8 MFMAs"
+        assert not self._sched(half_disjoint=False).halfDisjoint
 
     def test_slack_of_sol102(self):
         s = self._sched()
@@ -8077,110 +7999,48 @@ class TestRingGate:
 
 
 class TestRingWalkChoice:
-    """Kernel._chooseRingWalk ranks the walks with even halves by ringSlack and
-    _getKernelSource regenerates a kernel whose ring placement raised."""
+    """Kernel._chooseRingWalk ranks the walks with a half-disjoint body by ringSlack."""
 
     class _Sched:
         def __init__(self, cfg):
             self.config = cfg
+            self.halfDisjoint = cfg["slack"] is not None
 
         def build(self):
             pass
 
-        def ringSkipReason(self):
-            return self.config["reason"]
-
         def ringSlack(self):
             return self.config["slack"]
 
-    def _choose(self, monkeypatch, walks, failed=None, default="n-major", forced=None):
-        from types import SimpleNamespace
+    def _choose(self, monkeypatch, walks, default="n-major", forced=None):
         from tensilelite.Components.Subtile import Kernel as K
         monkeypatch.setattr(K, "LogicalScheduler", self._Sched)
         if forced:
             monkeypatch.setenv("TENSILE_MXFP8_RING_WALK", forced)
         else:
             monkeypatch.delenv("TENSILE_MXFP8_RING_WALK", raising=False)
-        writer = SimpleNamespace(mxfp8RingFailed=failed or {})
-
-        def config(walk, ringPlacement=False):
-            assert ringPlacement
-            reason, slack = walks[walk]
-            return {"walk": walk, "reason": reason, "slack": slack}
-        scheduler, note = K._chooseRingWalk(writer, config, default)
-        return (scheduler.config["walk"] if scheduler else None), note, writer.mxfp8RingWalk
+        scheduler, note = K._chooseRingWalk(
+            lambda walk: {"walk": walk, "slack": walks[walk]}, default)
+        return (scheduler.config["walk"] if scheduler else None), note
 
     def test_looser_walk_wins(self, monkeypatch):
-        walk, note, tried = self._choose(monkeypatch, {
-            "n-major": (None, (0.3, 0.6)), "m-major": (None, (0.3, 0.5))})
-        assert walk == tried == "m-major" and note.startswith("applied m-major (")
+        walk, note = self._choose(monkeypatch, {"n-major": (0.3, 0.6), "m-major": (0.3, 0.5)})
+        assert walk == "m-major" and note.startswith("applied m-major (")
+        assert "vs n-major" in note
 
     def test_tie_keeps_the_default_walk(self, monkeypatch):
-        walk, note, _ = self._choose(monkeypatch, {
-            "n-major": (None, (0.3, 0.5)), "m-major": (None, (0.3, 0.5))})
+        walk, note = self._choose(monkeypatch, {"n-major": (0.3, 0.5), "m-major": (0.3, 0.5)})
         assert walk == "n-major" and "tie with m-major" in note
 
-    def test_failed_walk_hands_over_then_falls_back(self, monkeypatch):
-        walks = {"n-major": (None, (0.2, 0.5)), "m-major": (None, (0.3, 0.5))}
-        walk, note, _ = self._choose(monkeypatch, walks, {"n-major": "B0: window full"})
-        assert walk == "m-major" and "after n-major: B0: window full" in note
-        walk, note, tried = self._choose(
-            monkeypatch, walks, {"n-major": "x", "m-major": "y"})
-        assert walk is None and tried is None
-        assert note == "fallback: n-major: x; m-major: y"
-
-    def test_no_even_walk_skips(self, monkeypatch):
-        walk, note, _ = self._choose(monkeypatch, {
-            "n-major": ("half MFMAs 48/32", None), "m-major": ("not 2x2 partitions", None)})
-        assert walk is None
-        assert note == "skipped: n-major: half MFMAs 48/32; m-major: not 2x2 partitions"
+    def test_no_half_disjoint_walk_skips(self, monkeypatch):
+        walk, note = self._choose(monkeypatch, {"n-major": None, "m-major": None})
+        assert walk is None and note == "skipped: not half-disjoint"
+        walk, _note = self._choose(monkeypatch, {"n-major": None, "m-major": (0.3, 0.5)})
+        assert walk == "m-major"
 
     def test_forced_walk(self, monkeypatch):
-        walks = {"n-major": (None, (0.2, 0.5)), "m-major": (None, (0.3, 0.5))}
+        walks = {"n-major": (0.2, 0.5), "m-major": (0.3, 0.5)}
         assert self._choose(monkeypatch, walks, forced="m-major")[0] == "m-major"
-
-    def test_kernel_source_regenerates_after_ring_infeasible(self):
-        from types import SimpleNamespace
-        from tensilelite.KernelWriter import KernelWriter
-        from tensilelite.Components.Subtile.RingPlacement import RingInfeasible
-        inits, walks = [], iter(["n-major", "m-major", None])
-
-        def body(kernel, tPA, tPB):
-            walk = next(walks)
-            writer.mxfp8RingWalk = walk
-            if walk is not None:
-                raise RingInfeasible(f"{walk} does not fit")
-            return 0, f"s_endpgm // after {sorted(writer.mxfp8RingFailed)}\n"
-        writer = SimpleNamespace(
-            _initKernel=lambda kernel, tPA, tPB: inits.append(1),
-            _registerKernelArgs=lambda kernel: None,
-            states=SimpleNamespace(kernelName="k"), kernelArgDefs=[], stringIdx=0,
-            kernelBodySubtile=body,
-            debugConfig=SimpleNamespace(forceGenerateKernel=False))
-        kernel = {"UseSubtileImpl": True, "TileProcessingStrategy": "None",
-                  "MacroTile0": 256, "MacroTile1": 256, "DepthU": 128, "NumThreads": 256}
-        source = KernelWriter._getKernelSource(writer, kernel)
-        assert "after ['m-major', 'n-major']" in source and len(inits) == 3
-        assert writer.mxfp8RingFailed == {"n-major": "n-major does not fit",
-                                          "m-major": "m-major does not fit"}
-
-    def test_kernel_source_reraises_without_a_ring_walk(self):
-        from types import SimpleNamespace
-        from tensilelite.KernelWriter import KernelWriter
-        from tensilelite.Components.Subtile.RingPlacement import RingInfeasible
-
-        def body(kernel, tPA, tPB):
-            raise RingInfeasible("no walk")
-        writer = SimpleNamespace(
-            _initKernel=lambda kernel, tPA, tPB: None,
-            _registerKernelArgs=lambda kernel: None,
-            states=SimpleNamespace(kernelName="k"), kernelArgDefs=[], stringIdx=0,
-            kernelBodySubtile=body,
-            debugConfig=SimpleNamespace(forceGenerateKernel=False))
-        kernel = {"UseSubtileImpl": True, "TileProcessingStrategy": "None",
-                  "MacroTile0": 256, "MacroTile1": 256, "DepthU": 128, "NumThreads": 256}
-        with pytest.raises(RingInfeasible, match="no walk"):
-            KernelWriter._getKernelSource(writer, kernel)
 
 
 class TestInsertRingConsumerWaits:

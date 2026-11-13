@@ -3997,97 +3997,6 @@ def _moduleGaps(module):
     return gaps
 
 
-def _halfMemoryPlan(eligible, readGroups, loadCount, evenLoads=False):
-    """Joint ds_read and load gaps for one half, one memory op a gap
-    where the half has room.
-
-    eligible lists, in order, the MFMA gaps open to a ds_read or a load.
-    readGroups holds (allowed gaps, read count) per group of reads that
-    keep their order; a group's last allowed gap is its deadline. Loads
-    are paced evenly over the capacity the reads leave: a gap counts only
-    for the share of it no read group needs. With evenLoads the loads are
-    first paced over the whole half, which keeps them from bunching late
-    when wide read windows overlap narrow ones, and fall back to the
-    read-aware pacing only if the reads then miss a deadline. Reads take
-    the other gaps, earliest deadline first and as early as allowed, two
-    to a gap only where one a gap would miss a deadline. A load never
-    shares its gap.
-
-    Returns (gaps per read group, load gaps), or None when the reads
-    leave the loads no capacity or a group cannot meet its deadline.
-    """
-    n = len(eligible)
-    index = {gap: i for i, gap in enumerate(eligible)}
-    allowed = []
-    capacity = [1.0] * n
-    for gaps, count in readGroups:
-        positions = sorted(index[gap] for gap in set(gaps) if gap in index)
-        if count and not positions:
-            return None
-        allowed.append(positions)
-        for i in positions if count else ():
-            capacity[i] -= min(1.0, count / len(positions))
-    capacity = [max(0.0, c) for c in capacity]
-    allowedSets = [set(positions) for positions in allowed]
-    deadline = [positions[-1] if positions else -1 for positions in allowed]
-    order = sorted(range(len(readGroups)), key=lambda g: (deadline[g], g))
-
-    def paced(capacity):
-        loads = []
-        room = sum(capacity)
-        if not loadCount:
-            return loads
-        if room <= 0:
-            return None
-        acc = 0.0
-        for i, c in enumerate(capacity):
-            acc += c
-            while (len(loads) < loadCount
-                   and acc + 1e-9 >= (len(loads) + 0.5) * room / loadCount):
-                loads.append(max(i, loads[-1] + 1) if loads else i)
-        if len(loads) < loadCount or loads[-1] >= n:
-            return None
-        return loads
-
-    def assigned(loads):
-        loadSet = set(loads)
-        free = [i for i in range(n) if i not in loadSet]
-        remaining = [count for _, count in readGroups]
-        targets = [[] for _ in readGroups]
-        for cursor, i in enumerate(free):
-            pending = [g for g in order if remaining[g]]
-            if not pending:
-                break
-            if any(deadline[g] < i for g in pending):
-                return None
-            doubled = False
-            for g in pending:
-                group = [k for k in pending if deadline[k] <= deadline[g]]
-                demand = sum(remaining[k] for k in group)
-                avail = sum(
-                    1 for j in free[cursor:]
-                    if j <= deadline[g] and any(j in allowedSets[k] for k in group))
-                if demand > 2 * avail:
-                    return None
-                doubled = doubled or demand > avail
-            for _ in range(2 if doubled else 1):
-                ready = [g for g in order if remaining[g] and i in allowedSets[g]]
-                if not ready:
-                    break
-                targets[ready[0]].append(eligible[i])
-                remaining[ready[0]] -= 1
-        if any(remaining):
-            return None
-        return targets, [eligible[i] for i in loads]
-
-    for pacing in ([1.0] * n, capacity) if evenLoads else (capacity,):
-        loads = paced(pacing)
-        plan = None if loads is None else assigned(loads)
-        if plan is not None:
-            return plan
-    return None
-
-
 def _halfCellOrderSafe(sequence, cellOf, pathOrders, modules, swapsCrossFences=False):
     """Whether a half's final order keeps every cross-cell dependency.
 
@@ -4207,54 +4116,41 @@ def _relaxCrossedFences(sequence, cellOf, fenceCell):
 
 
 def _scheduleHalfDisjointHalf(
-        cells, minGapDsReadToWait, earliestWriteShadow=None, mfmaBase=0,
-        scaleShadows=None, cellComments=(), crossCellReads=False, ringRules=None):
-    """Schedule every partition cell of one half-disjoint half together.
+        cells, ringRules, earliestWriteShadow=None, mfmaBase=0,
+        scaleShadows=None, cellComments=()):
+    """Schedule every partition cell of one half-disjoint half together on
+    the ring, under one rung (ringRules) of RING_LADDER.
 
     cells holds (emittedModules, pathOrders, preMfmaOrders, mfmas) per cell
     in issue order; only the first may open the half. The MFMAs are
     concatenated and the cells share one placer. Each later cell's
     local-read wait stays in the gap right before its first MFMA, alone,
-    so it fences the reads of the cells before it. Reads stay inside
-    their own cell and at least minGapDsReadToWait MFMAs ahead of the
-    next fence. Loads keep their half and their order, but no longer
-    their cell: when the half has a gap for every ds_read and load, the
-    two are interleaved so each gap holds at most one of them, loads
-    paced evenly over the gaps the reads leave (_halfMemoryPlan). A half
-    with more memory ops than gaps keeps each cell's reads where the
-    cell scheduler puts them, and places the loads over the whole half
-    by the cell scheduler's rules. The scalar address updates between the
-    loads then leave the load gaps for the least loaded gaps their own
-    register dependences allow (_requestUnits).
+    so it fences the reads of the cells before it. Loads keep their half
+    and their order, but no longer their cell. The loads and reads take
+    the gaps RingPlacement gives them (ringTargets); a read stays
+    ringRules.fenceLead MFMAs ahead of every fence it crosses. The scalar
+    address updates between the loads then leave the load gaps for the
+    least loaded gaps their own register dependences allow (_requestUnits).
 
-    With crossCellReads a later cell's reads may also take the gaps of
-    earlier cells in the half, from their floors (_crossCellReadFloors)
-    on, and at least minGapDsReadToWait MFMAs ahead of every fence they
-    cross. A half with a partial local-read wait keeps its reads in their
-    cells, since a read moved ahead of it would change what it waits for.
+    A later cell's reads may take the gaps of earlier cells in the half,
+    from their floors (_crossCellReadFloors) on. A half with a partial
+    local-read wait keeps its reads in their cells, since a read moved
+    ahead of it would change what it waits for.
 
     appendC1ScaleShadowReads later adds the ``scaleShadows`` C0-entry
     scale refreshes to the C1 tail. The gaps placeScaleShadowReads gives
-    them without sharing a load, from the half's barrier and fences, are
-    left out of the plan and take no load and no data read past the
-    two-read cap. The entries placed here are removed from the list.
+    them without sharing a load, from the half's barrier and fences, take
+    no load and no data read past the two-read cap. The entries placed
+    here are removed from the list.
 
     cellComments is the marker emitted ahead of each later cell's wait.
     Comments of the cells' paths take no slot.
-    Returns None when the cells do not fit this scheme, no load placement
-    keeps every gap within its limits and the load-run cap, or the result
-    would reorder a cross-cell dependency; the caller then schedules each
-    cell on its own.
-
-    With ring (TENSILE_MXFP8_RING=1) the loads and reads take the gaps
-    RingPlacement gives them (ringTargets) in one pass, in place of
-    _halfMemoryPlan and the fallback attempts, and RingInfeasible is raised
-    rather than falling back.
+    Returns None when the cells do not fit this scheme (a cell of one MFMA,
+    or a later cell that syncs). Raises RingInfeasible when the rung's
+    limits do not hold or the result would reorder a cross-cell dependency.
     """
     spi = _MXFP8_FOLLOWER_SLOTS
-    ring = ringRules is not None
-    if ring:
-        minGapDsReadToWait = ringRules.fenceLead
+    minGapDsReadToWait = ringRules.fenceLead
     modules, mfmas, starts, split, orders, cellOf = [], [], [], [], [], {}
     for c, (emitted, pathOrders, preMfmaOrders, cellMfmas) in enumerate(cells):
         if len(cellMfmas) < 2:
@@ -4266,7 +4162,7 @@ def _scheduleHalfDisjointHalf(
         pre = [[base + mid for mid in order] for order in preMfmaOrders]
         paths = [[base + mid for mid in order] for order in pathOrders]
         orders += pre + paths
-        split.append(_splitHalfDisjointCell(modules, paths, pre, cellMfmas, ring))
+        split.append(_splitHalfDisjointCell(modules, paths, pre, cellMfmas, True))
         starts.append(len(mfmas))
         mfmas.extend(cellMfmas)
     ends = starts[1:] + [len(mfmas)]
@@ -4304,7 +4200,7 @@ def _scheduleHalfDisjointHalf(
         return _isDsRead(inst) and sum(map(_isDsRead, intervalInsts(gap))) + (
             shadowReads[gap]) < _MXFP8_DATA_DS_READS
 
-    crossCellReads = crossCellReads and not any(
+    crossCellReads = not any(
         isinstance(inst, SWaitCnt) and not _isFullLgkmDrain(inst)
         and (inst.dscnt > 0 or inst.kmcnt > 0)
         for em in modules for inst in em.instructions)
@@ -4313,14 +4209,10 @@ def _scheduleHalfDisjointHalf(
         return not _isDsRead(inst) or all(
             fence - gap >= minGapDsReadToWait for fence in seams if fence > gap)
 
-    readCap = (_MXFP8_DATA_DS_READS, _MXFP8_DATA_DS_READ_OVERFLOW)
-    loadRules = [rules.oneDtlLoadPerInterval, dtlRun]
-    if ring:
-        reads = ringRules.readsPerGap or len(modules) * spi
-        readCap = (max(reads, readCap[0]), max(reads, readCap[1]))
-        if ringRules.loadsPerGap != 1:
-            loadRules = [] if ringRules.loadsPerGap is None else [
-                rules.dtlLoadsPerInterval(ringRules.loadsPerGap)]
+    reads = ringRules.readsPerGap or len(modules) * spi
+    readCap = (max(reads, _MXFP8_DATA_DS_READS), max(reads, _MXFP8_DATA_DS_READ_OVERFLOW))
+    # Past one load a gap, the cap follows the load targets (ringLoadCap).
+    loadRules = [rules.oneDtlLoadPerInterval, dtlRun] if ringRules.loadsPerGap == 1 else []
     placer = _SlotPlacer(
         intervals, len(modules), orders,
         validators=[outsideSeams, besideScaleShadows] + (
@@ -4330,7 +4222,7 @@ def _scheduleHalfDisjointHalf(
             rules.minGapDsReadToWait, rules.noM0WithBufferLoad,
             rules.noValuWithDtl, *loadRules[1:],
         ],
-        preferences=[rules.valuNeedsLeader, rules.dtlAvoidsDsRead],
+        preferences=[rules.valuNeedsLeader],
         adjusters=adjusters,
         onPlace=rules.trackPlacement,
         slotsPerInterval=spi,
@@ -4349,7 +4241,7 @@ def _scheduleHalfDisjointHalf(
             opened = rounded
     shadowFirst = opened // spi
     # The ring's barrier-gap ds_read issues right behind the barrier, where there is room.
-    barrierRead = ring and barrierAtTop and syncEnd % spi != 0
+    barrierRead = barrierAtTop and syncEnd % spi != 0
     if barrierRead:
         opened = syncEnd
     for gap, c in seams.items():
@@ -4412,15 +4304,14 @@ def _scheduleHalfDisjointHalf(
         _orderReadsAroundLiveSourceWrites(
             split[c][2], rules.earliestWriteShadow, mfmaBase)
         for c in range(len(cells))]
-    if ring:
-        # The LR pointer swaps ahead of a chain's first read would fill the
-        # barrier gap; they issue ahead of MFMA 0 instead.
-        for c in range(len(cells)):
-            lead = 0
-            while lead < len(readPaths[c]) and isinstance(readPaths[c][lead][1], VXorB32):
-                lead += 1
-            split[0][1].extend(readPaths[c][:lead])
-            readPaths[c] = readPaths[c][lead:]
+    # The LR pointer swaps ahead of a chain's first read would fill the
+    # barrier gap; they issue ahead of MFMA 0 instead.
+    for c in range(len(cells)):
+        lead = 0
+        while lead < len(readPaths[c]) and isinstance(readPaths[c][lead][1], VXorB32):
+            lead += 1
+        split[0][1].extend(readPaths[c][:lead])
+        readPaths[c] = readPaths[c][lead:]
     requests = [item for c in range(len(cells)) for item in split[c][3]]
     bundles, pending = _requestBundles(requests)
 
@@ -4432,11 +4323,6 @@ def _scheduleHalfDisjointHalf(
             end -= 1
         return end
 
-    eligible = [
-        interval for interval in range(firstInterval, tailFrom(firstInterval))
-        if interval not in seams and not shadowReads[interval] and not any(
-            _isWaitCnt(x) or _isBarrier(x) or _isVALU(x)
-            for x in intervalInsts(interval))]
     operands = [set().union(*(_vgprIndices(getattr(m, name, None))
                               for name in ("a", "b", "mxsa", "mxsb")))
                 for m in mfmas]
@@ -4452,67 +4338,45 @@ def _scheduleHalfDisjointHalf(
             deadline = min(deadline, consumer - ringRules.lead)
         return floor, deadline
 
-    if ring:
-        def ownWindow(c, item):
-            if c == 0:
-                floor = firstInterval
-            elif crossCellReads:
-                floor = max(firstInterval, _crossCellReadFloors(
-                    [item], mfmas, starts[c], ends[c], firstInterval)[0])
-            else:
-                floor = -(-cellOpen[c] // spi)
-            return ringWindow(c, item[1], floor)
-        # The half's prefix (split[0][1]) issues ahead of MFMA 0, before any read.
-        pinned = {mid for c in range(len(cells)) for part in (0, 1, 3, 4)
-                  if c or part != 1 for mid, _ in split[c][part]}
-        if _hoistRingBarrierRead(readPaths, orders, firstInterval, ownWindow, pinned):
-            placer.relink(orders)
-    # Each item's earliest gap; a cell's reads are planned in groups of
-    # equal floor, which keep their path order.
+    def ownWindow(c, item):
+        if c == 0:
+            floor = firstInterval
+        elif crossCellReads:
+            floor = max(firstInterval, _crossCellReadFloors(
+                [item], mfmas, starts[c], ends[c], firstInterval)[0])
+        else:
+            floor = -(-cellOpen[c] // spi)
+        return ringWindow(c, item[1], floor)
+    # The half's prefix (split[0][1]) issues ahead of MFMA 0, before any read.
+    pinned = {mid for c in range(len(cells)) for part in (0, 1, 3, 4)
+              if c or part != 1 for mid, _ in split[c][part]}
+    if _hoistRingBarrierRead(readPaths, orders, firstInterval, ownWindow, pinned):
+        placer.relink(orders)
+    # Each item's earliest gap.
     floors = [[-(-cellOpen[c] // spi)] * len(readPaths[c]) for c in range(len(cells))]
     if crossCellReads:
         for c in range(1, len(cells)):
             floors[c] = [
-                max(floor, firstInterval if ring else -(-opened // spi))
+                max(floor, firstInterval)
                 for floor in _crossCellReadFloors(
                     readPaths[c], mfmas, starts[c], ends[c], firstInterval)]
-    if ring:
-        floors[0] = [firstInterval] * len(readPaths[0])
-    nearFence = {
-        gap for fence in seams if crossCellReads
-        for gap in range(fence - minGapDsReadToWait + 1, fence)}
-    groups, groupCells = [], []
-    for c in range(len(cells)):
-        high = ends[c] - 1 - minGapDsReadToWait
-        runs = {}
-        for (_mid, inst), floor in zip(readPaths[c], floors[c]):
-            runs[floor] = runs.get(floor, 0) + _isDsRead(inst)
-        for low, count in runs.items():
-            if count:
-                groups.append(([g for g in eligible if low <= g <= high
-                                and g not in nearFence], count))
-                groupCells.append(c)
-    plan = None if ring else _halfMemoryPlan(eligible, groups, len(bundles),
-                                             evenLoads=crossCellReads)
+    floors[0] = [firstInterval] * len(readPaths[0])
 
     def placeReads(c, targets):
-        """One cell's read path from its floor on, inside its own cell
-        unless crossCellReads lets it into earlier cells.
-
-        Without targets the reads pack as the cell scheduler packs them,
-        which keeps them minGapDsReadToWait MFMAs ahead of the cell's end.
-        """
+        """One cell's read path from its floor on, each ds_read from its
+        target gap on, inside its own cell unless crossCellReads lets it
+        into earlier cells."""
         placer.window = (opened if crossCellReads else cellOpen[c],
                          (ends[c] - 1) * spi - 1)
         savedWait = rules.earliestWaitCntPos
         if c:
             rules.earliestWaitCntPos = (ends[c] - 1) * spi
-        remaining = iter(targets or ())
+        remaining = iter(targets)
         limit = opened if crossCellReads else cellOpen[c]
         for (mid, inst), floor in zip(readPaths[c], floors[c]):
             if crossCellReads and c:
                 limit = max(limit, floor * spi)
-            if targets is not None and _isDsRead(inst):
+            if _isDsRead(inst):
                 target = next(remaining, None)
                 if target is not None:
                     limit = max(limit, target * spi)
@@ -4563,41 +4427,21 @@ def _scheduleHalfDisjointHalf(
                 targets.setdefault(c, []).append(gap)
         return targets, loadTargets, [(read.chain, read.deadline, read.name) for read in reads]
 
-    readTargets, ringLoadGaps = {}, []
-    if ring:
-        readTargets, ringLoads, ringDeadlines = ringTargets()
-    elif plan is not None:
-        for c, targets in zip(groupCells, plan[0]):
-            readTargets.setdefault(c, []).extend(targets)
+    ringLoadGaps = []
+    readTargets, ringLoads, ringDeadlines = ringTargets()
     for c in range(len(cells)):
         if readPaths[c]:
-            placeReads(c, readTargets.get(c) if plan is not None or ring else None)
-    if ring:
-        readIds = {id(inst) for c in range(len(cells)) for _, inst in readPaths[c]}
-        placedGaps = {c: [] for c in range(len(cells))}
-        for p, slot in enumerate(placer._placed):
-            for mid, inst in slot:
-                if _isDsRead(inst) and id(inst) in readIds:
-                    placedGaps[cellOf[mid]].append(p // spi)
-        landed = [gap for c in range(len(cells)) for gap in placedGaps[c]]
-        for (_c, deadline, name), gap in zip(ringDeadlines, landed):
-            if gap > deadline and not ringRules.dense:
-                raise RingInfeasible(f"{name}: placed at gap {gap} past its deadline {deadline}")
-
-    tailEnd = tailFrom(firstInterval)
-
-    def loadGaps(reads):
-        """Gaps after the barrier with this many ds_reads and room for a request."""
-        return [
-            interval for interval in range(firstInterval, tailEnd)
-            if interval not in seams and not shadowReads[interval]
-            and sum(map(_isDsRead, intervalInsts(interval))) == reads
-            and not any(_isWaitCnt(x) or _isBarrier(x) or _isVALU(x)
-                        for x in intervalInsts(interval))
-            and len(intervalInsts(interval)) <= spi - 2]
-
-    def evenly(gaps, count):
-        return [gaps[index * len(gaps) // count] for index in range(count)]
+            placeReads(c, readTargets.get(c, []))
+    readIds = {id(inst) for c in range(len(cells)) for _, inst in readPaths[c]}
+    placedGaps = {c: [] for c in range(len(cells))}
+    for p, slot in enumerate(placer._placed):
+        for mid, inst in slot:
+            if _isDsRead(inst) and id(inst) in readIds:
+                placedGaps[cellOf[mid]].append(p // spi)
+    landed = [gap for c in range(len(cells)) for gap in placedGaps[c]]
+    for (_c, deadline, name), gap in zip(ringDeadlines, landed):
+        if gap > deadline and not ringRules.dense:
+            raise RingInfeasible(f"{name}: placed at gap {gap} past its deadline {deadline}")
 
     # Scalar ALU leave the stream's chain only when no other path of the
     # half shares a register with them; waits and barriers stay ahead of
@@ -4698,12 +4542,10 @@ def _scheduleHalfDisjointHalf(
         for bundle, target in zip(bundles, targets):
             start = max(limit, target * spi)
             # Address updates ahead of a request issue after the previous
-            # load, so only m0 and its load wait for the target gap.
-            if ((ring or rules.dtlDsReadLimit is not None) and len(bundle) > 2
-                    and _isM0Update(bundle[-2][1])):
+            # load and before the target gap, which m0 and its load keep.
+            if len(bundle) > 2 and _isM0Update(bundle[-2][1]):
                 lead, bundle = bundle[:-2], bundle[-2:]
-                # On the ring they leave the target gap to m0 and its load.
-                if ring and target * spi > limit:
+                if target * spi > limit:
                     placer.window = (limit, target * spi - 1)
                 placer.placePath(lead, startLimit=limit)
                 placer.window = None
@@ -4713,15 +4555,6 @@ def _scheduleHalfDisjointHalf(
         if pending:
             placer.placePath(pending, startLimit=limit)
 
-    def overfullIntervals(loadsPerGap=1, slots=True):
-        count = 0
-        for begin in range(0, placer.totalSlots, spi):
-            insts = [item[1] for slot in placer._placed[begin:begin + spi]
-                     for item in slot if not isinstance(item[1], TextBlock)]
-            count += sum(_isDtlLoad(inst) for inst in insts) > loadsPerGap
-            count += slots and len(insts) > spi
-        return count
-
     def longestDtlRun():
         run = longest = 0
         for begin in range(0, placer.totalSlots, spi):
@@ -4729,90 +4562,24 @@ def _scheduleHalfDisjointHalf(
             longest = max(longest, run)
         return longest
 
-    # The joint plan goes first. Otherwise, as in the cell scheduler,
-    # requests take the gaps the reads left free and only the ones left
-    # over take gaps with one read, then two, under the run cap; then
-    # requests are spaced over every gap, with the cap and then without.
-    def snapped(targets):
-        """Planned load gaps moved to the nearest gaps the reads left free.
-
-        A read path's pointer swaps can take a planned load gap. A load
-        takes a gap with one read only when too few free gaps are left.
-        Returns (gaps, most reads beside a load), or None."""
-        free = set(loadGaps(0))
-        pool = sorted(free | set(loadGaps(1)))
-        result = []
-        for i, target in enumerate(targets):
-            ahead = len(targets) - i - 1
-            options = [g for g in pool if not result or g > result[-1]]
-            options = options[:len(options) - ahead] if ahead else options
-            if not options:
-                return None
-            result.append(min(
-                options, key=lambda g: (g not in free, abs(g - target), g)))
-        return result, int(any(g not in free for g in result))
-
-    attempts, chosen = [], []
-    planned = snapped(plan[1]) if plan is not None and bundles else None
-    if planned is not None:
-        attempts.append((planned[0], planned[1], True))
-    for reads in range(_MXFP8_DATA_DS_READ_OVERFLOW + 1) if bundles else ():
-        gaps, need = loadGaps(reads), len(bundles) - len(chosen)
-        if len(gaps) >= need:
-            attempts.append((sorted(chosen + evenly(gaps, need)), reads, True))
-            break
-        chosen += gaps
-    open_ = [g for g in range(firstInterval, max(intervals, firstInterval + 1))
-             if g not in seams and (g >= intervals or not shadowReads[g])] or [firstInterval]
-    spaced = evenly(open_, len(bundles)) if bundles else []
-    attempts += [(spaced, None, True), (spaced, None, False)]
-    saved = ([list(slot) for slot in placer._placed], list(placer._firstPos),
-             list(placer._lastPos), dict(rules.__dict__))
-    before = overfullIntervals()
-
-    def attempt(targets, readLimit, capped):
-        placer._placed = [list(slot) for slot in saved[0]]
-        placer._firstPos, placer._lastPos = list(saved[1]), list(saved[2])
-        rules.__dict__.update(saved[3])
-        rules.dtlDsReadLimit = readLimit
-        if capped and dtlRun not in placer._validators:
-            placer._validators.append(dtlRun)
-        if not capped and dtlRun in placer._validators:
-            placer._validators.remove(dtlRun)
-        placeRequestsAndOthers(targets)
-
-    # The first attempt that keeps the rules wins. When none does, the
-    # half is too dense to place jointly; its cells keep their own
-    # schedules, which measure faster there than any joint packing.
-    if ring:
-        # RingPlacement already chose which gaps share a read and a load.
-        perGap = ringRules.loadsPerGap
-        if perGap is None:
-            perGap = ringLoadCap(None, len(bundles), len(ringLoadGaps))
-            placer._validators.append(rules.dtlLoadsPerInterval(perGap))
-        attempt(ringLoads, None, ringRules.loadsPerGap == 1)
-        if not ringRules.dense and (
-                overfullIntervals(perGap, slots=False)
-                or (ringRules.loadsPerGap == 1 and longestDtlRun() > _MXFP8_MAX_DTL_RUN)):
-            counts = [[item[1] for slot in placer._placed[b:b + spi] for item in slot
-                       if not isinstance(item[1], TextBlock)]
-                      for b in range(0, placer.totalSlots, spi)]
-            def kind(x):
-                return ("L" if _isDtlLoad(x) else "m" if _isM0Update(x) else "R" if _isDsRead(x)
-                        else "w" if _isWaitCnt(x) else "b" if _isBarrier(x) else "v" if _isVALU(x)
-                        else "s")
-            raise RingInfeasible(
-                f"ring load targets overfill a gap: targets {ringLoads} gaps "
-                f"{'|'.join(''.join(map(kind, g)) for g in counts)} run {longestDtlRun()}")
-        attempts = []
-    for targets, readLimit, capped in attempts:
-        attempt(targets, readLimit, capped)
-        if capped and overfullIntervals() <= before and (
-                readLimit is None or longestDtlRun() <= _MXFP8_MAX_DTL_RUN):
-            break
-    else:
-        if not ring:
-            return None
+    perGap = ringRules.loadsPerGap
+    if perGap is None:
+        perGap = ringLoadCap(None, len(bundles), len(ringLoadGaps))
+        placer._validators.append(rules.dtlLoadsPerInterval(perGap))
+    placeRequestsAndOthers(ringLoads)
+    gaps = [[item[1] for slot in placer._placed[b:b + spi] for item in slot
+             if not isinstance(item[1], TextBlock)]
+            for b in range(0, placer.totalSlots, spi)]
+    if not ringRules.dense and (
+            any(sum(map(_isDtlLoad, gap)) > perGap for gap in gaps)
+            or (ringRules.loadsPerGap == 1 and longestDtlRun() > _MXFP8_MAX_DTL_RUN)):
+        def kind(x):
+            return ("L" if _isDtlLoad(x) else "m" if _isM0Update(x) else "R" if _isDsRead(x)
+                    else "w" if _isWaitCnt(x) else "b" if _isBarrier(x) else "v" if _isVALU(x)
+                    else "s")
+        raise RingInfeasible(
+            f"ring load targets overfill a gap: targets {ringLoads} gaps "
+            f"{'|'.join(''.join(map(kind, g)) for g in gaps)} run {longestDtlRun()}")
     _attachComments(placer, anchors)
 
     sequence = [item for item in split[0][1]] + [(None, mfmas[0])]
@@ -4849,10 +4616,8 @@ def _scheduleHalfDisjointHalf(
             mid = ("mfma", id(inst))
             cellOf[mid] = mfmaOf[id(inst)]
         keyed.append((mid, inst))
-    if not _halfCellOrderSafe(keyed, cellOf, orders, modules, swapsCrossFences=ring):
-        if ring:
-            raise RingInfeasible("ring placement reorders a cross-cell dependency")
-        return None
+    if not _halfCellOrderSafe(keyed, cellOf, orders, modules, swapsCrossFences=True):
+        raise RingInfeasible("ring placement reorders a cross-cell dependency")
     if crossCellReads:
         _relaxCrossedFences(
             keyed, cellOf,
@@ -4988,21 +4753,17 @@ def extractPathsFromBeforeDeps(emittedModules) -> Tuple[int, List[List[int]], Li
 
 
 def instructionScheduleHalf(
-        emittedLists, minGapDsReadToWait=_MIN_MFMA_GAP_DS_READ_TO_WAIT_DEFAULT,
-        earliestWriteShadow=None, mfmaBase: int = 0, scaleShadows=None,
-        cellComments=(), ring: bool = False, ringSteps=None):
-    """Schedule the partition cells of one half-disjoint MXFP8 half.
+        emittedLists, earliestWriteShadow=None, mfmaBase: int = 0, scaleShadows=None,
+        cellComments=(), ringSteps=None):
+    """Schedule the partition cells of one half-disjoint MXFP8 half on the ring.
 
     emittedLists holds each cell's emitted modules in issue order and
     cellComments the marker ahead of every cell after the first. The half
-    is scheduled as one cell (_scheduleHalfDisjointHalf), with reads free
-    to move into earlier cells and then without, or each cell on its own
-    as instructionSchedule would; the schedule estimated to run closest
-    to the MFMA cadence (_issueExcess) wins.
-    The C0-entry scale refreshes the winner reserves leave ``scaleShadows``.
-    With ring only the joint schedule with cross-cell reads is built, on the
-    RingPlacement targets; a half it does not fit raises RingInfeasible, and the
-    kernel writer regenerates the whole kernel on another walk or without the ring.
+    is scheduled as one cell (_scheduleHalfDisjointHalf) under the first
+    rung of RING_LADDER it fits; ringSteps, when given, gets (rung, why the
+    rungs before failed). The C0-entry scale refreshes the schedule
+    reserves leave ``scaleShadows``. RingInfeasible is raised when no rung
+    fits or the cells do not fit the joint scheme.
     """
     cells = []
     for emitted in emittedLists:
@@ -5011,75 +4772,32 @@ def instructionScheduleHalf(
             inst for inst in emitted[mfmaIdx].instructions
             if isinstance(inst, (MFMAInstruction, MXMFMAInstruction))]
         cells.append((emitted, pathOrders, preMfmaOrders, mfmas))
-    # The schedulers add the loads ahead of a VMEM wait to its count, and
-    # relax the local-read drains reads were moved ahead of.
+    if not all(_isMx8Schedule(cell[3]) for cell in cells):
+        raise RingInfeasible("half is not an MXFP8 schedule")
+    # The scheduler adds the loads ahead of a VMEM wait to its count, and
+    # relaxes the local-read drains reads were moved ahead of.
     waits = [inst for emitted in emittedLists for em in emitted
              for inst in em.instructions if _isWaitCnt(inst)]
     counts = [(inst.vlcnt, inst.dscnt) for inst in waits]
-
-    def restoreCounts():
+    whys = []
+    for step, ringRules in enumerate(RING_LADDER):
         for inst, (vlcnt, dscnt) in zip(waits, counts):
             inst.vlcnt, inst.dscnt = vlcnt, dscnt
-
-    def joint(crossCellReads, shadows, ringRules=None):
-        if not all(_isMx8Schedule(cell[3]) for cell in cells):
-            return None
-        return _scheduleHalfDisjointHalf(
-            cells, minGapDsReadToWait, earliestWriteShadow, mfmaBase,
-            shadows, cellComments, crossCellReads, ringRules)
-
-    if ring:
-        whys = []
-        for step, ringRules in enumerate(RING_LADDER):
-            restoreCounts()
-            shadows = None if scaleShadows is None else list(scaleShadows)
-            try:
-                scheduled = joint(True, shadows, ringRules)
-            except RingInfeasible as e:
-                whys.append(str(e))
-                continue
-            if scheduled is None:
-                raise RingInfeasible("half does not fit the joint scheme")
-            if scaleShadows is not None:
-                scaleShadows[:] = shadows
-            if ringSteps is not None:
-                ringSteps.append((step, " | ".join(whys)))
-            return scheduled
-        raise RingInfeasible(f"no rung of the ladder fits: {' | '.join(whys)}")
-
-    def alone(shadows):
-        result = Module()
-        base = mfmaBase
-        for c, cell in enumerate(cells):
-            if c:
-                result.add(cellComments[c - 1])
-            result.add(_scheduleHalfDisjointCell(
-                *cell, minGapDsReadToWait, earliestWriteShadow, base, shadows))
-            base += len(cell[3])
-        return result
-
-    # In order of preference on equal cost. Each build reserves from its
-    # own copy of the refreshes.
-    builds = [lambda shadows: joint(True, shadows),
-              lambda shadows: joint(False, shadows), alone]
-    best = None
-    for index, build in enumerate(builds):
-        restoreCounts()
         shadows = None if scaleShadows is None else list(scaleShadows)
-        scheduled = build(shadows)
-        if scheduled is None:
+        try:
+            scheduled = _scheduleHalfDisjointHalf(
+                cells, ringRules, earliestWriteShadow, mfmaBase, shadows, cellComments)
+        except RingInfeasible as e:
+            whys.append(str(e))
             continue
-        cost = _issueExcess(_moduleGaps(scheduled))
-        if best is None or cost < best[0]:
-            best = (cost, index, scheduled, shadows)
-    _cost, index, scheduled, shadows = best
-    if index != len(builds) - 1:
-        restoreCounts()
-        shadows = None if scaleShadows is None else list(scaleShadows)
-        scheduled = builds[index](shadows)
-    if scaleShadows is not None:
-        scaleShadows[:] = shadows
-    return scheduled
+        if scheduled is None:
+            raise RingInfeasible("half does not fit the joint scheme")
+        if scaleShadows is not None:
+            scaleShadows[:] = shadows
+        if ringSteps is not None:
+            ringSteps.append((step, " | ".join(whys)))
+        return scheduled
+    raise RingInfeasible(f"no rung of the ladder fits: {' | '.join(whys)}")
 
 
 def instructionSchedule(emittedModules, multiDU: bool = False,

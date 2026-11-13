@@ -1409,51 +1409,35 @@ def _emitDualPeriodTailScaleSrdAlignment(kernel, unrollIdx, scaleTiA, scaleTiB):
 RING_WALKS = ("n-major", "m-major")
 
 
-def _chooseRingWalk(writer, schedulerConfig, defaultOrder):
-  """The built ring scheduler of the walk to try next and its log note, or None and
-  the note when no walk is left (the kernel then keeps its default walk, ring off).
+def _chooseRingWalk(schedulerConfig, defaultOrder):
+  """The built scheduler of the walk whose halves the ring splits more easily, and
+  its log note; None and the note when neither walk gives a half-disjoint body.
 
-  A walk is a candidate when its 2x2 halves pass ringSkipReason (n-major splits M,
-  m-major splits N). Candidates rank by ringSlack, then defaultOrder first. A walk
-  whose placement raised RingInfeasible is in writer.mxfp8RingFailed: the kernel
-  writer regenerates the kernel without it. TENSILE_MXFP8_RING_WALK restricts the
-  candidates to one walk.
+  n-major splits M, m-major splits N. A walk with a half-disjoint body is a
+  candidate; candidates rank by ringSlack, then defaultOrder first.
+  TENSILE_MXFP8_RING_WALK restricts the candidates to one walk.
   """
-  failed = getattr(writer, "mxfp8RingFailed", None) or {}
   forced = os.environ.get("TENSILE_MXFP8_RING_WALK")
   walks = sorted(RING_WALKS, key=lambda walk: walk != defaultOrder)
-  candidates, skipped = [], []
+  candidates = []
   for walk in walks:
     if forced and walk != forced:
       continue
-    scheduler = LogicalScheduler(schedulerConfig(walk, ringPlacement=True))
+    scheduler = LogicalScheduler(schedulerConfig(walk))
     scheduler.build()
-    reason = scheduler.ringSkipReason()
-    if reason is not None:
-      skipped.append(f"{walk}: {reason}")
-    elif walk not in failed:
+    if scheduler.halfDisjoint:
       candidates.append((scheduler.ringSlack(), walks.index(walk), walk, scheduler))
-  writer.mxfp8RingWalk = None
-  tried = "; ".join(f"{walk}: {why}" for walk, why in failed.items())
   if not candidates:
-    if failed:
-      return None, f"fallback: {tried}"
-    return None, f"skipped: {'; '.join(skipped)}"
+    return None, "skipped: not half-disjoint"
   candidates.sort(key=lambda c: (c[0], c[1]))
   slack, _rank, walk, scheduler = candidates[0]
-  writer.mxfp8RingWalk = walk
   def fmt(s):
     return f"loads/gap {s[0]:.3f} reads/read-gap {s[1]:.3f}"
+  why = fmt(slack)
   if len(candidates) > 1:
     other = candidates[1]
-    if other[0] == slack:
-      why = f"{fmt(slack)}, tie with {other[2]}"
-    else:
-      why = f"{fmt(slack)} vs {other[2]} {fmt(other[0])}"
-  else:
-    why = fmt(slack) + "".join(f"; {s}" for s in skipped)
-  if failed:
-    why += f"; after {tried}"
+    why += (f", tie with {other[2]}" if other[0] == slack
+            else f" vs {other[2]} {fmt(other[0])}")
   return scheduler, f"applied {walk} ({why})"
 
 
@@ -1599,10 +1583,7 @@ def mainLoop(writer, kernel):
       hasTDM = bool(kernel.get("enableTDMA")) and bool(kernel.get("enableTDMB"))
       grPlacement = (GRPlacementStrategy.BUNCHED if hasTDM
                      else GRPlacementStrategy.SPREAD)
-      ringPlacement = (schedulerPartitionPrefetch
-                       and os.environ.get("TENSILE_MXFP8_RING", "1") != "0")
-
-      def schedulerConfig(partitionOrder, ringPlacement=False):
+      def schedulerConfig(partitionOrder):
         return MFMASchedulerConfig(
           numMFMATilesM=M,
           numMFMATilesN=N,
@@ -1624,7 +1605,6 @@ def mainLoop(writer, kernel):
           uniformPgrEpoch=(schedulerPartitionPrefetch and schedulerPgr == 2),
           uniformEpochVmemCohortSize=5,
           halfDisjointLds=schedulerPartitionPrefetch,
-          ringPlacement=ringPlacement,
           grLoadsPerAtom=grLoadsPerAtom,
           partitionOrder=partitionOrder,
           grPlacement=grPlacement,
@@ -1638,10 +1618,9 @@ def mainLoop(writer, kernel):
           tailPartitionSizeM=tailPartitionSizeM,
         )
 
-      scheduler = None
-      if ringPlacement:
-        scheduler, ringNote = _chooseRingWalk(
-            writer, schedulerConfig, schedulerPartitionOrder)
+      scheduler = ringNote = None
+      if schedulerPartitionPrefetch:
+        scheduler, ringNote = _chooseRingWalk(schedulerConfig, schedulerPartitionOrder)
       if scheduler is None:
         scheduler = LogicalScheduler(schedulerConfig(schedulerPartitionOrder))
         scheduler.build()
@@ -1684,7 +1663,7 @@ def mainLoop(writer, kernel):
     module.add(SNop(waitState=0, comment="nop after SSetReg"))
 
   module.add(scheduler.emitMainAndExitLoops(writer, kernel, tensorParametersA, tensorParametersB))
-  if ringPlacement:
+  if scheduler._ringSteps:
     cfg = scheduler.config
     steps = " ".join(f"{label}:{','.join(str(s) for s, _ in halves)}"
                      for label, halves in scheduler._ringSteps.items())
