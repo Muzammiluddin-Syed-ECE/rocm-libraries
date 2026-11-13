@@ -1409,15 +1409,16 @@ def _emitDualPeriodTailScaleSrdAlignment(kernel, unrollIdx, scaleTiA, scaleTiB):
 RING_WALKS = ("n-major", "m-major")
 
 
-def _chooseRingWalk(schedulerConfig, defaultOrder):
-  """The built scheduler of the walk whose halves the ring splits more easily, and
-  its log note; None and the note when neither walk gives a half-disjoint body.
+def _chooseRingWalk(schedulerConfig, defaultOrder, forced=None):
+  """The built scheduler of the walk whose halves the ring splits more easily, its
+  log note and the candidate walks in that order; None, the note and no walks when
+  neither walk gives a half-disjoint body.
 
   n-major splits M, m-major splits N. A walk with a half-disjoint body is a
-  candidate; candidates rank by ringSlack, then defaultOrder first.
-  TENSILE_MXFP8_RING_WALK restricts the candidates to one walk.
+  candidate; candidates rank by ringSlack, then defaultOrder first. forced, else
+  TENSILE_MXFP8_RING_WALK, restricts the candidates to one walk.
   """
-  forced = os.environ.get("TENSILE_MXFP8_RING_WALK")
+  forced = forced or os.environ.get("TENSILE_MXFP8_RING_WALK")
   walks = sorted(RING_WALKS, key=lambda walk: walk != defaultOrder)
   candidates = []
   for walk in walks:
@@ -1428,7 +1429,7 @@ def _chooseRingWalk(schedulerConfig, defaultOrder):
     if scheduler.halfDisjoint:
       candidates.append((scheduler.ringSlack(), walks.index(walk), walk, scheduler))
   if not candidates:
-    return None, "skipped: not half-disjoint"
+    return None, "skipped: not half-disjoint", []
   candidates.sort(key=lambda c: (c[0], c[1]))
   slack, _rank, walk, scheduler = candidates[0]
   def fmt(s):
@@ -1438,7 +1439,23 @@ def _chooseRingWalk(schedulerConfig, defaultOrder):
     other = candidates[1]
     why += (f", tie with {other[2]}" if other[0] == slack
             else f" vs {other[2]} {fmt(other[0])}")
-  return scheduler, f"applied {walk} ({why})"
+  return scheduler, f"applied {walk} ({why})", [c[2] for c in candidates]
+
+
+def nextRingWalk(walks, rungs, last):
+  """The walk to generate the kernel on next, or None to keep the last generation.
+
+  walks are the candidates in slack order, rungs maps each tried walk to its
+  highest ladder rung (None when it did not build) and last is the walk of the
+  last generation. Every walk is tried once; the lowest rung wins, then slack
+  order.
+  """
+  untried = [walk for walk in walks if walk not in rungs]
+  if untried:
+    return untried[0]
+  best = min((walk for walk in walks if rungs[walk] is not None),
+             key=lambda walk: (rungs[walk], walks.index(walk)))
+  return None if best == last else best
 
 
 def mainLoop(writer, kernel):
@@ -1619,8 +1636,10 @@ def mainLoop(writer, kernel):
         )
 
       scheduler = ringNote = None
+      ringWalks = []
       if schedulerPartitionPrefetch:
-        scheduler, ringNote = _chooseRingWalk(schedulerConfig, schedulerPartitionOrder)
+        scheduler, ringNote, ringWalks = _chooseRingWalk(
+          schedulerConfig, schedulerPartitionOrder, getattr(writer, "mxfp8RingWalk", None))
       if scheduler is None:
         scheduler = LogicalScheduler(schedulerConfig(schedulerPartitionOrder))
         scheduler.build()
@@ -1669,6 +1688,12 @@ def mainLoop(writer, kernel):
                      for label, halves in scheduler._ringSteps.items())
     whys = "; ".join(f"{label}[{h}] {why}" for label, halves in scheduler._ringSteps.items()
                      for h, (_s, why) in enumerate(halves) if why)
+    walk = ringNote.split()[1]
+    writer.mxfp8RingTrial = {
+      "walk": walk, "walks": ringWalks,
+      "rung": max((s for halves in scheduler._ringSteps.values() for s, _ in halves), default=0)}
+    rungs = dict(getattr(writer, "mxfp8RingRungs", {}), **{walk: writer.mxfp8RingTrial["rung"]})
+    ringNote += " by rung " + " ".join(f"{w}:{'-' if r is None else r}" for w, r in rungs.items())
     print(f"[mxfp8-ring] {ringNote} steps {steps or '-'} relaxed-by {whys or '-'} "
           f"tiles {cfg.numMFMATilesM}x{cfg.numMFMATilesN} "
           f"partitions {cfg.partitionSizesM}x{cfg.partitionSizesN} "

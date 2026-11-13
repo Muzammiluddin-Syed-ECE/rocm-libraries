@@ -7651,7 +7651,7 @@ class TestRingWalkChoice:
             monkeypatch.setenv("TENSILE_MXFP8_RING_WALK", forced)
         else:
             monkeypatch.delenv("TENSILE_MXFP8_RING_WALK", raising=False)
-        scheduler, note = K._chooseRingWalk(
+        scheduler, note, self.order = K._chooseRingWalk(
             lambda walk: {"walk": walk, "slack": walks[walk]}, default)
         return (scheduler.config["walk"] if scheduler else None), note
 
@@ -7659,6 +7659,7 @@ class TestRingWalkChoice:
         walk, note = self._choose(monkeypatch, {"n-major": (0.3, 0.6), "m-major": (0.3, 0.5)})
         assert walk == "m-major" and note.startswith("applied m-major (")
         assert "vs n-major" in note
+        assert self.order == ["m-major", "n-major"]
 
     def test_tie_keeps_the_default_walk(self, monkeypatch):
         walk, note = self._choose(monkeypatch, {"n-major": (0.3, 0.5), "m-major": (0.3, 0.5)})
@@ -7673,6 +7674,27 @@ class TestRingWalkChoice:
     def test_forced_walk(self, monkeypatch):
         walks = {"n-major": (0.2, 0.5), "m-major": (0.3, 0.5)}
         assert self._choose(monkeypatch, walks, forced="m-major")[0] == "m-major"
+        assert self.order == ["m-major"]
+
+    def test_next_walk_tries_every_walk_then_keeps_the_lowest_rung(self):
+        from tensilelite.Components.Subtile.Kernel import nextRingWalk
+        walks = ["n-major", "m-major"]
+        assert nextRingWalk(walks, {"n-major": 9}, "n-major") == "m-major"
+        assert nextRingWalk(walks, {"n-major": 9, "m-major": 5}, "m-major") is None
+        assert nextRingWalk(walks, {"n-major": 5, "m-major": 9}, "m-major") == "n-major"
+        assert nextRingWalk(walks, {"n-major": 5}, "n-major") == "m-major"
+
+    def test_next_walk_tie_keeps_the_slack_order(self):
+        from tensilelite.Components.Subtile.Kernel import nextRingWalk
+        walks = ["m-major", "n-major"]
+        assert nextRingWalk(walks, {"m-major": 1, "n-major": 1}, "n-major") == "m-major"
+        assert nextRingWalk(walks, {"m-major": 1}, "m-major") == "n-major"
+
+    def test_next_walk_skips_a_walk_that_did_not_build(self):
+        from tensilelite.Components.Subtile.Kernel import nextRingWalk
+        walks = ["n-major", "m-major"]
+        assert nextRingWalk(walks, {"n-major": 10, "m-major": None}, None) == "n-major"
+        assert nextRingWalk(walks, {"n-major": 10, "m-major": None}, "n-major") is None
 
 
 class TestInsertRingConsumerWaits:
