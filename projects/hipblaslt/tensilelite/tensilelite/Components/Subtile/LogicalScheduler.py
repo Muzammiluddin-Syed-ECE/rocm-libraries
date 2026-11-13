@@ -22,7 +22,7 @@ The schedule is built in these passes:
 """
 
 from __future__ import annotations
-from ...ExecutionPolicy import hasStaticAssignment
+from ...ExecutionPolicy import hasStaticAssignment, isStreamK
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Callable, ClassVar, Dict, List, Optional, Tuple, Union
@@ -4926,6 +4926,12 @@ class LogicalScheduler:
           there are no A/B holes (single-K tiles).
         * Small-MT Weave: planner weave, no lend (loop already has headroom).
         """
+        self._foldScratchHoles = []   # dead K=0 holes for the DPP coalesce scratch (fold path only)
+        self._foldOperandScaleRegs = set()  # all A/B/MXSA/MXSB tile regs; scratch must avoid these
+        self._foldScaleOnlyRegs = set()  # MXSA/MXSB tile regs only; staging must anchor above these
+        self._distFoldActive = False  # no-lend selector (staging HIGH); StreamK off unless SK3_NOLEND
+        self._distFoldValley = False  # valley blend-scratch gate;            StreamK off unless SK3_VALLEY
+        self._distFoldWeave  = False  # gap-registration weave relocation;    StreamK off unless SK3_WEAVE
         largeTile = (kernel["MacroTile0"] > 256) or (kernel["MacroTile1"] > 256)
         if largeTile:
             # Lending the K=0 tiles assumes the store runs after every MFMA has
@@ -4964,7 +4970,106 @@ class LogicalScheduler:
             dead_ids = self._deadOperandTileIds(unroll_iter)
             has_ab_holes = bool(dead_ids.get("A") or dead_ids.get("B"))
             if self.config.numSubIterK >= 2 and has_ab_holes:
-                return {}, self._operandLendVgprs(dead_ids)   # weave kept, partial (dead-hole) lend
+                # Distributed coalesce weave: do NOT lend the K=0 holes into the pool. Lending them
+                # drops the store staging (elementSumIdx) into those LOW holes, where it aliases the
+                # LIVE last-K operands the woven MFMAs read -> relocating an MFMA past an accvgpr_read
+                # clobbers that operand (GPU-verified). Keeping them reserved lets staging anchor
+                # HIGH/disjoint (like the nofold woven store at ~249 VGPRs). Instead, STASH the dead
+                # K=0 hole bases so the DPP coalesce draws its blend/pack scratch from them: those
+                # regs are genuinely dead (no woven last-K MFMA reads K=0), LOW, and therefore
+                # disjoint from BOTH the live operands AND the high staging -- register-neutral.
+                # Distributed fold fires fully on the full-tile owner's DIRECT store (StreamK off).
+                # Under StreamK the owner also reads/accumulates workspace partials before storing,
+                # and that machinery conflicts with the distributed layout (hipblaslt-bench --verify:
+                # ~0.47% ZEROS at 4096x2048x512 F4BS, SK3). So the three distributed changes are OFF
+                # under StreamK by default (collapsed, shipping-correct baseline).
+                #
+                # isStreamK(kernel) -- NOT kernel.get("StreamK"): the solution encodes StreamK via
+                # TileProcessingStrategy and may carry no numeric "StreamK" key, so a .get would read
+                # 0 and wrongly keep the distributed fold on for a StreamK kernel.
+                #
+                # BISECTION: the three changes are decoupled into independent sub-flags so each can be
+                # re-enabled ONE AT A TIME under StreamK via env (SK3_NOLEND / SK3_VALLEY / SK3_WEAVE)
+                # to localize which one corrupts the StreamK partial/fixup tiles. Non-StreamK always
+                # runs all three (unchanged). These env gates are a diagnostic, not a shipping switch.
+                _sk = isStreamK(kernel)
+                _env = __import__("os").environ
+                # Real SK3-distributed fold+weave.  Three levers, each fixed for StreamK:
+                #  * staging height: the fold path checks out ValuC FIRST (anchors HIGH ~v196) THEN
+                #    lends, so ValuC is high whether or not we lend.  "no-lend" adds NO staging height;
+                #    it only WITHHOLDS the dead K=0 holes from the store's coordinate/address/cvt temps.
+                #    Under SK0 that is harmless, but under StreamK those temps then first-fit straight
+                #    into the ValuC staging window (GPU-verified collision: coord temps at v194-200 vs
+                #    ValuC=196 -> ~0.47% ZEROS).  FIX 2: under StreamK LEND the holes -- keeps ValuC
+                #    high AND frees the low holes for the store temps so they land clear of staging.
+                #    SK0 keeps the proven no-lend (staging high, holes withheld).
+                #  * valley blend/pack scratch in headroom: proven clean on both SK0 and StreamK.
+                #  * weave (terminal-MFMA relocation into the owner store gaps): FIX 1 arm-guards the
+                #    gap registration to the full-tile OWNER arm only (see _captureCoalesceGap /
+                #    cvt-gap, gated on _fusedFullTileNoGuards).
+                # SK3_COLLAPSE forces the safe collapsed baseline (no distributed changes) for A/B.
+                #  * weave (terminal-MFMA relocation into the owner store gaps): GPU-verified to NaN
+                #    under StreamK and to KEEP NaN-ing through lend+valley (combined bench -> nan),
+                #    while it is correct at SK0.  It is NOT a register-count wall (fits at 249 VGPR);
+                #    the terminal-MFMA relocation has a StreamK-specific liveness/scheduling hazard
+                #    (the relocated last-K MFMA reads loop operands/scales whose validity across the
+                #    owner store is only guaranteed under the SK0 no-lend layout) that is localized to
+                #    the weave but not yet fully root-caused.  Default: weave OFF under StreamK
+                #    (distributed fold kept -- high staging + valley coalesce -- MFMA weave collapsed;
+                #    correct, bench 7.2e-05).  SK3_WEAVE re-enables it for continued investigation.
+                _collapse = _sk and bool(_env.get("SK3_COLLAPSE"))
+                # SK0_FORCE_LEND: diagnostic -- make SK0 (non-StreamK) use LEND like StreamK, to
+                # isolate whether the weave NaN is caused by the lend (register layout) or by the
+                # StreamK store structure.  Default off (SK0 keeps proven no-lend).
+                _nolend = (not _sk) and not _collapse and not _env.get("SK0_FORCE_LEND")
+                self._distFoldValley = (not _collapse) and (not _sk or bool(_env.get("SK3_VALLEY", "1")))
+                self._distFoldWeave  = (not _collapse) and (not _sk or bool(_env.get("SK3_WEAVE")))
+                self._distFoldActive = _nolend   # legacy alias == no-lend selector
+                # Every physical register backing an A/B/MXSA/MXSB operand or scale tile. The woven
+                # terminal MFMAs read loop-invariant scale tiles (MXSA/MXSB) that live INSIDE this
+                # range and are never reloaded in the store region, so the DPP coalesce scratch must
+                # never write here -- a batchB-pack cvt landing on a live scale reg feeds a garbage
+                # scale into a later woven MFMA (GPU-verified NaN: pack=v188 clobbered scaleA v190/191
+                # under the StreamK lend layout, where elementSumIdx's slot overlaps the scale tile).
+                # "dead K=0" holes are NOT excluded from this set on purpose: the loop recycles operand
+                # registers across K, so a hole can physically coincide with a live last-K source; the
+                # scratch stays clear of the whole operand/scale range, matching develop's dedicated
+                # pack ring. The emitter's _coalesceValleyScratch intersects every candidate with this.
+                _osr = set()
+                for _b, _sz in self._operandLendVgprs(None):
+                    _osr.update(range(_b, _b + _sz))
+                self._foldOperandScaleRegs = _osr
+                # Scale-only subset (MXSA/MXSB tiles).  The weave relocates last-K MFMAs that READ
+                # these scale tiles into the store gaps, so the fused-store ValuC staging must anchor
+                # ABOVE them: if a first-fit staging checkout lands on a freed scale reg, the fold
+                # epilogue's own accvgpr_read overwrites that scale with acc data, and the relocated
+                # MFMA then reads acc-staging data as its scale -> +/-Inf -> NaN (GPU single-step-trace
+                # verified: accvgpr_read v152 clobbers scaleA 0x7e7e7d7d, woven MFMA -> 0x7f800000).
+                # A/B holes are intentionally EXCLUDED here -- they stay lendable so the DPP coalesce
+                # scratch can still reuse them.  buildSubtileFusedStore reserves these across the
+                # ValuC checkout under the weave.
+                _scaleRegs = set()
+                for _tensor in ("SA", "SB"):
+                    for _tile in getattr(self, "vgprTiles" + _tensor, []):
+                        _rl = getattr(_tile, "regList", None)
+                        if _rl is not None and getattr(_rl, "is_vgpr", False) and _rl.indices:
+                            _scaleRegs.update(_rl.indices)
+                self._foldScaleOnlyRegs = _scaleRegs
+                if _env.get("SK3_DIAG"):
+                    __import__("sys").stderr.write(
+                        f"[SK3_BISECT] streamK={_sk} collapse={_collapse} nolend={_nolend} "
+                        f"valley={self._distFoldValley} weave={self._distFoldWeave} "
+                        f"MT={kernel.get('MacroTile0')}x{kernel.get('MacroTile1')}\n")
+                if _nolend:
+                    self._foldScratchHoles = self._operandLendVgprs(dead_ids)
+                    return {}, []                                # SK0: no-lend, staging HIGH
+                # StreamK (and SK3_COLLAPSE): LEND the holes.  ValuC still anchors high via
+                # checkout-first; the lend only frees the low holes for the store's coord/cvt temps.
+                # The live last-K MXSA/MXSB scales that physically occupy some of these "dead" holes
+                # are re-reserved in buildSubtileFusedStore (after the lend, before the staging
+                # checkout) via states.mxsa/mxsb.tileInfo -- the tile-id liveness here cannot see them.
+                self._foldScratchHoles = self._operandLendVgprs(dead_ids)
+                return {}, self._operandLendVgprs(dead_ids)
             return None, self._operandLendVgprs(None)          # no holes: fall back to full lend
         return {}, []
 
@@ -5129,6 +5234,24 @@ class LogicalScheduler:
             (storeCfg if storeCfg is not None else self.config).numPartitionsM \
             if stagedStores else 1
         writer.states.subtileFusedLendVgprs = lendTiles
+        # Dead K=0 hole bases the DPP coalesce draws its blend/pack scratch from (set by
+        # _selectPlsinFusedStorePolicy on the no-lend fold path; [] otherwise).
+        writer.states.subtileFoldScratchHoles = getattr(self, "_foldScratchHoles", [])
+        # Operand/scale tile registers the coalesce scratch must never overwrite (woven MFMAs read
+        # the live MXSA/MXSB scales that sit in this range). Consumed by _coalesceValleyScratch.
+        writer.states.subtileFoldOperandScaleRegs = getattr(self, "_foldOperandScaleRegs", set())
+        # MXSA/MXSB scale-tile registers only: reserved across the fused-store ValuC checkout under
+        # the weave so staging anchors above the live scales (prevents the accvgpr_read scale clobber).
+        writer.states.subtileFoldScaleOnlyRegs = getattr(self, "_foldScaleOnlyRegs", set())
+        # Distributed-fold gate: the emitter's valley-scratch arm reads this so no-lend staging,
+        # valley blend scratch and the gap-registration weave stay consistent (all on, or all off
+        # under StreamK>0 where the owner's partial-accumulation store needs the collapsed baseline).
+        writer.states.subtileDistFoldActive = getattr(self, "_distFoldActive", False)
+        writer.states.subtileDistFoldValley = getattr(self, "_distFoldValley", False)
+        # Gate for the coalesce emitter's develop-style gap registration (pair["gap"]): when off
+        # (StreamK collapsed baseline), the emitter leaves pair["gap"] unset so the shared develop
+        # candidate path relocates no terminal MFMAs into the fused store -> collapsed, correct.
+        writer.states.subtileDistFoldWeave = getattr(self, "_distFoldWeave", False)
         savedGroups = writer.states.subtileWeaveMfmaGroups
         savedMaster = writer.states.subtileWeaveMfmaGroupsMaster
         savedCaptures = writer.states.subtileWeaveCaptureInstances
@@ -5159,9 +5282,13 @@ class LogicalScheduler:
                 # terminal MFMAs intact. Stock (no lease env) moves them here as before.
                 _leaseMode = bool(__import__("os").environ.get("WEAVE_PACKVALC")
                                   or __import__("os").environ.get("WEAVE_PACKFREE"))
+                # DIAG (WEAVE_NO_APPLY): register the inter-phase gaps (cvt-interleave +
+                # staging scratch stay) but relocate ZERO terminal MFMAs. Isolates the
+                # MFMA relocation from the fold's cvt-interleave/scratch as the NaN trigger.
+                _noApply = bool(__import__("os").environ.get("WEAVE_NO_APPLY"))
                 self._planCapturedTerminalMfmas(
                     fusedEmitted, writer.states.subtileWeaveCaptureInstances,
-                    storeModule, _mfmaLatency, applyMoves=not _leaseMode)
+                    storeModule, _mfmaLatency, applyMoves=(not _leaseMode) and not _noApply)
                 # EXPERIMENT (WEAVE_PACKFREE): a second emit pass that draws each eligible
                 # woven pair's pack scratch quad from the free-list lease computed above
                 # (retired operand VGPRs) instead of the dedicated pack ring. Re-emit with
@@ -5467,6 +5594,13 @@ class LogicalScheduler:
         real single move on the final (lease-applied) store.
         """
         mfmaEms, allInsts = self._plsinTerminalMfmas(emitted_3d)
+        # DIAG (WEAVE_LATENCY_MULT): scale the MFMA->accvgpr-read separation the planner
+        # demands. The gap check counts INSTRUCTIONS as a cycle proxy; the fold fills gaps
+        # with cheap 1-cycle VALU, so a gap can pass on count yet be too tight in cycles.
+        # If a large mult drives the error back to the ~7e-5 floor, the NaN is this latency.
+        _latMult = __import__("os").environ.get("WEAVE_LATENCY_MULT")
+        if _latMult:
+            requiredCycles = int(requiredCycles * float(_latMult))
         if not allInsts or not captures or requiredCycles <= 0:
             return 0
         # All of a register's writers, in pool order. A block-major schedule puts
@@ -5530,6 +5664,12 @@ class LogicalScheduler:
             candidates = []   # (anchorPos, gap)
             validCapture = True
             for pair in capture.get("pairs", []):
+                # The DPP coalesce now registers its inter-phase gap in this SAME pair["gap"] slot
+                # (see _emit16bitSubtilePairedStoreCoalesce, gated on subtileDistFoldWeave), so the
+                # fused store relocates terminal MFMAs through the identical develop candidate path
+                # below -- the weave lands in the same gap location as the plain woven store rather
+                # than a fold-specific convert-gap list.  gap B (between the two coalesced stores)
+                # stays on pair["gaps"] and is intentionally NOT read here.
                 gap = pair.get("gap")
                 anchor = pair.get("gapAnchor")
                 anchorPos = position.get(id(anchor))
@@ -5583,6 +5723,13 @@ class LogicalScheduler:
                         chosen = gap
                 if chosen is not None:
                     capturePlan[id(producer)] = chosen
+            if __import__("os").environ.get("VALLEY_WEAVE_DIAG"):
+                _cand_anchors = sorted(a for a,_ in candidates)
+                __import__("sys").stderr.write(
+                    f"[VALLEY_PLAN] candidates(gaps)={len(candidates)} consumers={len(consumers)} "
+                    f"qualifying={len(qualifying)} capturePlan={len(capturePlan)} "
+                    f"reqCycles={requiredCycles} cand_anchorPos[:6]={_cand_anchors[:6]} "
+                    f"consumer_readPos[:6]={sorted(consumers.values())[:6]}\n")
             if __import__("os").environ.get("WEAVE_PLACE"):
                 # Ground-truth placement dump for the forward-allocator recreate experiment.
                 # Per producer (allInsts order): index, consumer (store read) position, and
@@ -5777,9 +5924,26 @@ class LogicalScheduler:
             return 0
 
         moved = {id(inst) for inst in allInsts}
-        moved -= self._plsinProducersWithClobberedSources(emitted_3d, allInsts)
+        _nAll = len(moved)
+        _clob = self._plsinProducersWithClobberedSources(emitted_3d, allInsts)
+        moved -= _clob
+        _nAfterClob = len(moved)
         for plan in plans:
             moved.intersection_update(plan.keys())
+        if __import__("os").environ.get("VALLEY_WEAVE_DIAG"):
+            __import__("sys").stderr.write(
+                f"[VALLEY_WEAVE] terminalMFMAs={_nAll} clobber_rejected={len(_clob)} "
+                f"after_clobber={_nAfterClob} after_plan_intersect={len(moved)} "
+                f"plans={len(plans)}\n")
+        # DIAG (WEAVE_APPLY_LIMIT): relocate only the first N terminal MFMAs (allInsts
+        # order) to bisect whether a single move already corrupts (systematic hazard) or
+        # it takes a specific count/position. Deterministic subset of `moved`.
+        _lim = __import__("os").environ.get("WEAVE_APPLY_LIMIT")
+        if _lim is not None:
+            _ordered = [id(p) for p in allInsts if id(p) in moved]
+            moved = set(_ordered[:int(_lim)])
+            __import__("sys").stderr.write(
+                f"[WEAVE_APPLY_LIMIT] capping relocations to {int(_lim)} of {len(_ordered)}\n")
         if not moved:
             return 0
 

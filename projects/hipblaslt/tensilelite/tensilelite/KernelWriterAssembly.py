@@ -16402,25 +16402,45 @@ class KernelWriterAssembly(KernelWriter):
                           and tuple(kernel.get("ISA", ())) == (9, 5, 0)
                           and kernel.get("MatrixInstM") == 16
                           and len(_miwtDed) >= 2 and _miwtDed[0] >= 4)
-    if self.states.subtileFusedLendVgprs and _foldActiveDed:   # weave-with-lend fold path
-      try:
-        self.states.subtileCoalesceDedStoreData = self.vgprPool.checkOutAligned(4, 2, tag="coalesceDedStoreData", preventOverflow=True)
-        self.states.subtileCoalesceDedPack = self.vgprPool.checkOutAligned(4, 2, tag="coalesceDedPack", preventOverflow=True)
-      except Exception:
-        # +8 does not fit (saturated tile): release any partial grab, fall back to ValuC reuse.
-        if self.states.subtileCoalesceDedStoreData >= 0:
-          self.vgprPool.checkIn(self.states.subtileCoalesceDedStoreData)
-        self.states.subtileCoalesceDedStoreData = -1
-        self.states.subtileCoalesceDedPack = -1
+    # Dedicated blend/pack scratch for the distributed coalesce weave: two genuinely-free 4-aligned
+    # quads. On the no-lend fold path the K=0 operand holes are NOT lent into the pool, so the
+    # operands stay checked out and the pool's lowest free aligned quads are the HIGH headroom above
+    # the operand high-water (e.g. v248-255) -- disjoint from BOTH the live operands AND the high
+    # store staging. This is the ONLY register class that aliases neither: the K=0 holes physically
+    # reuse the live last-K operands the woven MFMAs read (GPU-verified NaN), and the staging is live.
+    # Costs +8 VGPRs (fits: mt256x256 goes 248->256, within the 256 cap). Gated on the fold being
+    # active; preventOverflow falls back to -1 (ValuC reuse / collapsed) if it truly cannot fit.
+    # The DPP coalesce blend/pack scratch is NOT grabbed here (prologue): a first-fit checkout now,
+    # before the per-element staging allocates, lands inside the staging region (GPU-verified
+    # collision). Instead GlobalWriteBatch._coalesceValleyScratch grabs the two quads at EMIT time,
+    # when operands + staging are already checked out, so first-fit naturally returns the free
+    # headroom above the staging (disjoint from both operands and staging), and checks them back in
+    # after each coalesce's stores.  subtileCoalesceDedStoreData/Pack stay -1 (unused).
     lentVgprs = []
-    for _base, _size in (self.states.subtileFusedLendVgprs or []):
-      if any((_base + _k) in _protected for _k in range(_size)):
-        continue
-      try:
-        self.vgprPool.addFromCheckOut(_base)
-        lentVgprs.append(_base)
-      except Exception:
-        pass
+    def _doOperandLend():
+      for _base, _size in (self.states.subtileFusedLendVgprs or []):
+        if any((_base + _k) in _protected for _k in range(_size)):
+          continue
+        try:
+          self.vgprPool.addFromCheckOut(_base)
+          lentVgprs.append(_base)
+        except Exception:
+          pass
+    # Lend ORDER vs the ValuC (staging) checkout decides where staging lands.  The lent tiles are
+    # DEAD K=0 operand holes LOW in the file (operand region); lending them BEFORE the first-fit
+    # ValuC checkout makes checkOutAligned grab a low hole, so the store's staging window aliases the
+    # LIVE last-K woven operands -> the weave planner's clobber guard refuses every relocation and
+    # the weave collapses to one cluster.  On the fold path we instead check out ValuC FIRST (below),
+    # while the operands are still held, so it anchors ABOVE the live-operand high-water (disjoint
+    # staging, like the no-lend nofold build at ValuC~196); THEN we lend the dead holes so the
+    # floor-4 coalesce batch / cvt scratch still reuse them -- disjoint staging at no net VGPR cost.
+    # Non-fold / large-tile paths keep the original lend-before-ValuC order (byte-identical).
+    if not _foldActiveDed:
+      _doOperandLend()
+
+    # Weave scale-liveness reservation is applied AFTER the fold operand lend below (the lend is what
+    # frees the scale-holding registers); see the _weaveScaleReserved block after _doOperandLend.
+    _weaveScaleReserved = []
 
     # --- establish store prerequisites (normally done by endSummation) ---
     self.states.serializedStore = True
@@ -16445,6 +16465,43 @@ class KernelWriterAssembly(KernelWriter):
     self.states.c.startVgprValu = fusedStartVgprValu
     self.states.subtileFusedStartVgprValuLast = fusedStartVgprValu
     module.add(RegSet("v", "vgprValuC", fusedStartVgprValu))
+
+    # Fold path: lend the dead K=0 operand holes NOW, AFTER ValuC anchored high (see the lend-order
+    # note above).  The holes become available to the later cvt/coalesce-batch checkouts, so the
+    # floor-4 batch fits without pushing ValuC down onto the live woven operands.
+    if _foldActiveDed:
+      _doOperandLend()
+
+    # Weave scale-liveness: the fold lend above just freed the dead K=0 operand holes -- but on the
+    # MXFP4 path the loop ping-pongs registers, so some of those "dead" holes PHYSICALLY hold the
+    # live last-K MXSA/MXSB scales a relocated MFMA still reads.  If left Available, the store's
+    # per-element acc-staging (setupStoreElementsForBatch's checkOutAligned -> elementSumIdx) first-
+    # fits onto them and the accvgpr_read overwrites the scale with f32 acc data; the woven MFMA then
+    # reads acc data as its scale -> +Inf -> bf16 NaN (GPU single-step trace: accvgpr_read v152
+    # clobbers scaleA 0x7e7e7d7d).  The tile-id liveness can't see this (the scales live in holes it
+    # marks dead), so reserve the AUTHORITATIVE scale-tile registers -- states.mxsa/mxsb.tileInfo
+    # .vgprTiles, the exact dests the scale ds_reads write (SubtileScaleEmit) -- as Unavailable so
+    # staging anchors clear of them.  Restored before the lent-tile reclaim at store teardown.
+    if _foldActiveDed and bool(getattr(self.states, "subtileDistFoldWeave", False)):
+      # The last-K MXSA/MXSB scales the woven MFMAs read physically occupy registers that the
+      # scale-tile structures no longer track at store time -- some are dead K=0 operand holes the
+      # loop reused for the last-K scale ds_read.  The only set that still enumerates every operand/
+      # scale tile register at store time is subtileFoldOperandScaleRegs.  Reserve every such reg
+      # that the fold lend just freed (Available): the live last-K operands are still InUse and are
+      # skipped; the freed regs that held live scales are now held so the per-element acc-staging
+      # (setupStoreElementsForBatch) anchors above them.  The DPP-coalesce scratch, which also draws
+      # from these holes, then falls back to its ValuC-reuse path where a hole is unavailable
+      # (collapsed-but-correct at that element) rather than corrupting a live scale.
+      _osr = getattr(self.states, "subtileFoldOperandScaleRegs", set()) or set()
+      _vpool = self.vgprPool.getPool()
+      for _r in sorted(_osr):
+        if _r < len(_vpool) and _vpool[_r].status == RegisterPool.Status.Available:
+          self.vgprPool.remove(_r, 1, tag="weaveScaleLive")
+          _weaveScaleReserved.append(_r)
+      if __import__("os").environ.get("WEAVE_SCALE_DIAG"):
+        __import__("sys").stderr.write(
+          f"[WEAVE_SCALE_RESERVE3] osr={len(_osr)} reserved={_weaveScaleReserved[:40]} "
+          f"v152_167_reserved={[r for r in range(152,168) if r in _weaveScaleReserved]}\n")
 
     # --- NonEdge guard SGPRs (normally allocated at post-loop L5159-5165, after
     # mainLoop). Allocate them NLL-locally from the drain-era pool and undefine
@@ -16807,11 +16864,16 @@ class KernelWriterAssembly(KernelWriter):
     # exactly what the subsequently-emitted PLAIN NLL / post-loop expect.
     for _name in reversed(lentSgprs):
       self.removeSgprVarFromPool(_name)
+    # Release the weave scale-liveness reservation (Unavailable -> Available), restoring the pool
+    # for the PLAIN NLL arm.  These regs were never checked out, only marked Unavailable, so add()
+    # (not removeFromCheckOut) is the inverse.
+    for _r in reversed(_weaveScaleReserved):
+      self.vgprPool.add(_r, 1, tag="weaveScaleLive")
     # Reclaim the lent input VGPR tiles (mark in-use again) so the PLAIN NLL arm and
     # the end-of-kernel deallocVgprTiles observe the exact original pool state.
     for _base in reversed(lentVgprs):
       self.vgprPool.removeFromCheckOut(_base)
-    # PROTOTYPE: release the dedicated blend/pack quads.
+    # Release the dedicated coalesce blend/pack quads.
     if getattr(self.states, "subtileCoalesceDedPack", -1) >= 0:
       self.vgprPool.checkIn(self.states.subtileCoalesceDedPack)
     if getattr(self.states, "subtileCoalesceDedStoreData", -1) >= 0:
@@ -18009,6 +18071,15 @@ class KernelWriterAssembly(KernelWriter):
       if self.states.laneSGPRCount >= 2:
         module.add(SMovB32(dst=sgpr(_oddMaskSgpr+1), src=hex(0xAAAAAAAA), comment="odd-lane select mask hi32"))
     if getattr(cvtVgprStruct, "vgprLaneGroupDelta", -1) < 0:
+      return module
+    # Distributed-weave suppression: vgprPermAddr/vgprLaneGroupDelta are allocated in the operand
+    # range (no high headroom on the 255/256 ceiling tile), so even this single hoisted write
+    # clobbers an A-operand that the pipelined post-store MFMAs read un-reloaded (GPU-verified NaN:
+    # the hoist writes v32/v33 = A[2,K=0]).  Under the weave the coalesce recomputes the row-byte
+    # delta per-batch into a STAGING slot via the constant-mask path (see
+    # _emit16bitSubtilePairedStoreCoalesce), so skip the hoist entirely and leave the dedicated regs
+    # unwritten.  subtileHoistedPermAddr/LaneGroupDelta stay False so batches recompute.
+    if bool(getattr(self.states, "subtileDistFoldWeave", False)):
       return module
     from .Components.GlobalWriteBatch import plsinStorePermlane16Active
     ws = kernel["WavefrontSize"]

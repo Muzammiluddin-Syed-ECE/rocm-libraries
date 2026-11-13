@@ -2684,7 +2684,7 @@ class GlobalWriteBatchWriter:
                   # still run under full EXEC.
                   storeCodeModule.add(self._emit16bitSubtilePairedStoreCoalesce(aAddr, aS0, aS1, prefixOffset,
                                         sumIdx0, sumIdx1, partnerAddrCalc, lowBlockM, blockIdxM=lowBlockM, blockIdxN=blockIdxN,
-                                        forceSlc=fusedA2APushPass))
+                                        forceSlc=fusedA2APushPass, curElementIdx=elementIdx))
                   storeCodeModule.add(SBranch(labelName=afterL.getLabelName(), comment="skip uncoalesced fallback"))
                   storeCodeModule.add(fbL)
                   self._emitGuardedPairedNoCoalesce(storeCodeModule, prevSba0Idx, prevSba1Idx, prefixOffset, blockIdxN, forceSlc=fusedA2APushPass)
@@ -2698,7 +2698,7 @@ class GlobalWriteBatchWriter:
                   wpB = _weavePairIdx if (self._weaveMode and _weavePairIdx is not None) else None
                   storeCodeModule.add(self._emit16bitSubtilePairedStoreCoalesce(aAddr, aS0, aS1, prefixOffset,
                                         sumIdx0, sumIdx1, partnerAddrCalc, lowBlockM, blockIdxM=lowBlockM, blockIdxN=blockIdxN,
-                                        weavePairB=wpB, forceSlc=fusedA2APushPass))
+                                        weavePairB=wpB, forceSlc=fusedA2APushPass, curElementIdx=elementIdx))
                 if skipLabel is not None:
                   storeCodeModule.add(skipLabel)
                 self.storesIssued += 1
@@ -4351,7 +4351,7 @@ class GlobalWriteBatchWriter:
             # block provably valid), so it runs under full EXEC -- the DPP reads are valid.
             coalesceMod = self._emit16bitSubtilePairedStoreCoalesce(aAddr, aS0, aS1, prefixOffset,
                       sumIdx0, sumIdx1, partnerAddrCalc, lowBlockM, blockIdxM=lowBlockM, blockIdxN=blockIdxN,
-                      forceSlc=forceSlc)
+                      forceSlc=forceSlc, curElementIdx=elementIdx)
             # DPPStoreFold singular decider: the interior peel is guard-free (every block provably
             # valid), so it coalesces UNCONDITIONALLY -- no size gate, no branch over the DPP store.
             mod.add(coalesceMod)
@@ -4717,10 +4717,168 @@ class GlobalWriteBatchWriter:
     isCoalesceSecondPair = canCoalesce and (pairIdx % 2 == 1) and _samePair(elementIdx - 3, elementIdx - 2, tt0 - 3)
     return isCoalesceFirstPair, isCoalesceSecondPair
 
+  def _coalesceValleyScratch(self, curElementIdx: int, excludeBases,
+                             partnerSumIdx0: int = -1, partnerSumIdx1: int = -1,
+                             needVPack: bool = False):
+    """Pick two disjoint 4-consecutive 2-aligned STAGING quads that are provably RETIRED
+    (never reloaded) for the rest of this batch, to serve as a DPP coalesce's batchB-pack and
+    blended-store-data scratch WITHOUT reusing batchA's own (reloaded) slots.
+
+    The subtile staging region is a cycling working set: batchA's accumulator window
+    (elementSumIdx) is re-targeted by a later element's v_accvgpr_read, so a store write into it
+    is seen by the weave planner's clobber guard as a future conflict with that reloaded staging
+    -> the guard refuses to relocate the terminal MFMA -> the weave collapses to one cluster.  A
+    staging window whose LAST element in the drain precedes this coalesce's batchA (curElementIdx-3)
+    is never reloaded again, so no such conflict exists and the terminal MFMAs stay movable.
+
+    Register-neutral: every candidate is an already-allocated staging window holding dead data;
+    no fresh VGPR is checked out.  Returns (packBase, storeBase) in the absolute ValuC-region
+    namespace (same as elementSumIdx / sumIdx0), or None if two disjoint quads are not available
+    (the caller then falls back to the batchA ValuC reuse -- correct, locally un-woven)."""
+    # PRIMARY (batchB dead cvt-input reuse): the blend store-data and the batchB pack both draw from
+    # batchB's OWN accumulator windows (partnerSumIdx0/1).  Those two 4-reg windows feed the 8 batchB
+    # cvt packs and go DEAD the instant the last batchB pack reads them -- several instructions before
+    # the blend -- so reusing them as the pack (partnerSumIdx0, written in-place by the batchB cvt) and
+    # the blended store-data (partnerSumIdx1, written by the blend) costs ZERO fresh VGPRs and keeps
+    # the scratch in the LOW ValuC region.  That low placement is the point: the high-headroom checkout
+    # below lands the scratch in the SAME window StreamK's lend'd coordinate temps occupy (GPU-verified
+    # NaN under StreamK), whereas batchB's accumulator slots are never where the coordinate math lives.
+    # Unlike batchA's windows, partnerSumIdx* belong to THIS coalesce's current element, so no earlier-
+    # retired-window bookkeeping is needed; the short blend->store lifetime never spans a future
+    # element's accvgpr_read (those are emitted after this whole coalesce module, not inside its blend).
+    #
+    # LOAD-BEARING EXCLUSION: under the StreamK lend layout elementSumIdx's physical slot can overlap
+    # the loop-invariant MXSA/MXSB scale tile that the woven terminal MFMAs still read (GPU-verified
+    # NaN: partnerSumIdx0 resolved to v188, whose [188:191] window clobbered scaleA v190/191 that a
+    # later woven MFMA reads -> garbage scale). So a batchB-input quad is only safe when it is disjoint
+    # from EVERY operand/scale tile register; otherwise skip it and fall through to the headroom
+    # checkout (which the allocator already placed clear of the operand/scale/staging ranges).
+    _osr = getattr(self.parentWriter.states, "subtileFoldOperandScaleRegs", set())
+    def _clearOfOperandScale(base):
+      return all((base + k) not in _osr for k in range(4))
+    # BatchB-input reuse is only safe when the weave is NOT relocating terminal MFMAs into this
+    # store (needVPack is the weave gate).  Under the weave the batchA pack vPack=vgprBf16Temp sits
+    # in the LOW operand region and a relocated MFMA reads it -- so the weave needs ALL THREE pack
+    # temps (vPack + the two coalesce quads) drawn from operand/scale-disjoint headroom; the low
+    # batchB-input windows cannot supply vPack.  Without the weave, vgprBf16Temp is dead by store
+    # time, so the two low batchB-input windows (clear of the operand/scale range) are enough.
+    if (not needVPack
+        and partnerSumIdx0 >= 0 and partnerSumIdx1 >= 0
+        and partnerSumIdx0 % 2 == 0 and partnerSumIdx1 % 2 == 0
+        and abs(partnerSumIdx1 - partnerSumIdx0) >= 4
+        and _clearOfOperandScale(partnerSumIdx0) and _clearOfOperandScale(partnerSumIdx1)):
+      self._coalesceScratchGrabbed = []   # nothing checked out; nothing to check back in
+      if __import__("os").environ.get("VALLEY_SCRATCH_DIAG"):
+        __import__("sys").stderr.write(
+          f"[VALLEY_BINPUT] pack={partnerSumIdx0} storeData={partnerSumIdx1}\n")
+      return (-1, partnerSumIdx0, partnerSumIdx1, -1)  # (vPack keep, vCoalescePack, vCoalesceStoreData, addr=none)
+    if __import__("os").environ.get("VALLEY_SCRATCH_DIAG") and not needVPack:
+      __import__("sys").stderr.write(
+        f"[VALLEY_BINPUT_SKIP] pack={partnerSumIdx0} storeData={partnerSumIdx1} "
+        f"overlapsOperandScale -> headroom checkout\n")
+    # SECONDARY: grab genuinely-free 4-aligned quads from the pool AT EMIT TIME (3 when the weave
+    # also needs a disjoint vPack, else 2).  By now the operands (low), scales and the per-element
+    # store staging (high) are all checked out, so first-fit returns the free HEADROOM above the
+    # staging -- disjoint from the operand/scale tiles the woven MFMAs read AND from live staging,
+    # exactly like develop's dedicated pack ring (v204-207).  This is the ONLY register class that
+    # aliases neither: the K=0 operand holes physically reuse the live last-K operands the woven
+    # MFMAs read (GPU-verified NaN), and the staging is live.  The caller checks these back in after
+    # the coalesce's two stores (see `_coalesceScratchGrabbed`); successive coalesces reuse the same
+    # headroom, so the VGPR high-water only rises by the +8/+12 peak.
+    pool = self.parentWriter.vgprPool
+    _gVP = -1; _gAddr = -1
+    try:
+      _g0 = pool.checkOutAligned(4, 2, tag="coalesceScratchSD", preventOverflow=False)
+      _g1 = pool.checkOutAligned(4, 2, tag="coalesceScratchPk", preventOverflow=False)
+      if needVPack:
+        _gVP   = pool.checkOutAligned(4, 2, tag="coalesceScratchVPack", preventOverflow=False)
+        # 4th quad: the per-batch address temps (vPermAddr/vAddrScratch/vVoff/vBlend).  Under the
+        # weave these cannot stay on the dedicated operand-range regs (vVoff is the buffer_store
+        # vaddr; a post-store MFMA reads that operand un-reloaded -> NaN).  The headroom checkout at
+        # this point sits at poolSize ~232, well under the 255 staging peak, so the 4th quad fits
+        # without raising the global high-water.  Checked back in with the others after the stores.
+        _gAddr = pool.checkOutAligned(4, 2, tag="coalesceScratchAddr", preventOverflow=False)
+    except Exception:
+      _g0 = -1; _g1 = -1; _gVP = -1; _gAddr = -1
+    if __import__("os").environ.get("VALLEY_SCRATCH_DIAG"):
+      __import__("sys").stderr.write(f"[VALLEY_GRAB] g0={_g0} g1={_g1} vPack={_gVP} addr={_gAddr} needVPack={needVPack}\n")
+    if _g0 >= 0 and _g1 >= 0 and (not needVPack or (_gVP >= 0 and _gAddr >= 0)):
+      self._coalesceScratchGrabbed = [g for g in (_g0, _g1, _gVP, _gAddr) if g >= 0]
+      return (_gVP, _g1, _g0, _gAddr)   # (vPack, vCoalescePack, vCoalesceStoreData, addrBase)
+    for _g in (_g0, _g1, _gVP, _gAddr):
+      if _g >= 0:
+        pool.checkIn(_g)
+    sumIdx = self.ss.elementSumIdx
+    n = len(self.batchElements)
+    lastElem = {}
+    for e in range(n):
+      b = sumIdx[e]
+      lastElem[b] = max(lastElem.get(b, -1), e)
+    excl = set()
+    for b in excludeBases:
+      for k in range(4):
+        excl.add(b + k)
+    excl |= _osr   # never draw retired-window scratch from an operand/scale tile reg (see above)
+    cvt = self.cvtVgprStruct
+    for attr in ("vgprBf16Temp", "vgprVoff", "vgprBlendTmp", "vgprPermAddr",
+                 "vgprLaneGroupDelta", "vgprAddrScratch"):
+      v = getattr(cvt, attr, -1)
+      if isinstance(v, int) and v >= 0:
+        for k in range(4):
+          excl.add(v + k)
+    cutoff = curElementIdx - 3   # retired strictly before batchA (the earlier coalesced pair)
+    free = set()
+    for b, le in lastElem.items():
+      if le < cutoff and b % 2 == 0:
+        for k in range(4):
+          if (b + k) not in excl:
+            free.add(b + k)
+    # NOTE: the dead K=0 operand holes are NOT a valid scratch source -- the main loop reuses operand
+    # registers across K, so those physical regs are read by the woven last-K MFMAs as LIVE operands
+    # (GPU-verified NaN). The dedicated high quads above are the real source; the retired-staging-
+    # window fallback below is register-neutral but ~nil early (staging cycles).
+    # Defensive (the load-bearing exclusion): never hand out a register inside a LIVE staging window
+    # -- an elementSumIdx window whose last store element is this coalesce or later still holds data
+    # to be stored. Writing blend/pack scratch there corrupts a pending store (GPU-verified: the old
+    # ValuC-reuse fallback wrote v220-227 inside live staging v220-235).
+    for b, le in lastElem.items():
+      if le >= cutoff:
+        for k in range(4):
+          free.discard(b + k)
+    def take(fr):
+      for base in sorted(fr):
+        if base % 2 == 0 and all((base + k) in fr for k in range(4)):
+          return base
+      return None
+    _holes = getattr(self.parentWriter.states, "subtileFoldScratchHoles", None) or []
+    # Retired-window fallback: take 4 disjoint quads when the weave needs vPack + an address window
+    # too (vPack, pack, storeData, addr), else 2.
+    _need = 4 if needVPack else 2
+    _bases = []
+    _fr = set(free)
+    for _ in range(_need):
+      _b = take(_fr)
+      if _b is None:
+        break
+      _bases.append(_b)
+      _fr.difference_update(range(_b, _b + 4))
+    _r = None
+    if len(_bases) == _need:
+      if needVPack:
+        _r = (_bases[2], _bases[1], _bases[0], _bases[3])  # (vPack, vCoalescePack, vCoalesceStoreData, addr)
+      else:
+        _r = (-1, _bases[0], _bases[1], -1)       # (vPack keep, vCoalescePack, vCoalesceStoreData, addr=none)
+    if __import__("os").environ.get("VALLEY_SCRATCH_DIAG"):
+      __import__("sys").stderr.write(
+        f"[VALLEY_SCRATCH] E={curElementIdx} holes={len(_holes)} "
+        f"free_regs={len(free)} need={_need} result={_r}\n")
+    return _r
+
   def _emit16bitSubtilePairedStoreCoalesce(self, addrCalc, sumIdx0: int, sumIdx1: int, prefixOffset: int,
                                          partnerSumIdx0: int, partnerSumIdx1: int, partnerAddrCalc,
                                          tt0: int = 0, blockIdxM: int = 0, blockIdxN: int = 0,
-                                         weavePairB=None, forceSlc: bool = False) -> Module:
+                                         weavePairB=None, forceSlc: bool = False,
+                                         curElementIdx: int = None) -> Module:
     """DPP store-coalesce on the Phase1/Phase2 PLSIN path.
 
     Coalesces this paired store (batchA = sumIdx0/1 at addrCalc, m-rows 0-31) with the
@@ -4798,6 +4956,32 @@ class GlobalWriteBatchWriter:
     foldCvtInterleave = (permlane16 and weavePairB is not None
                          and self._weaveMfmaGroups() is not None)
 
+    # Distributed-weave scratch is drawn entirely from this coalesce's own cvt-input (staging)
+    # windows -- vPack=sumIdx0 and vCoalescePack=partnerSumIdx0 packed in-place, vCoalesceStoreData
+    # =partnerSumIdx1 and the lane-math/address temps =sumIdx1, both dead the instant their cvts
+    # consume them.  Re-derived after the cvts (the row-byte delta via the constant mask below), so
+    # NO dedicated operand-range register is ever used.  This is only safe when none of the four
+    # windows is read post-store by the pipeline: under the StreamK lend layout a low staging slot is
+    # reused by the next tile's operand prefetch, so writing store scratch there is clobbered-and-read
+    # (GPU-verified NaN).  subtileFoldOperandScaleRegs marks exactly those read-across-store registers
+    # (operand + loop-invariant scale tiles).  When any window overlaps that set we cannot supply a
+    # clean dead home, so DO NOT weave this coalesce: collapse it to the monolithic ValuC-reuse store
+    # (correct, write-amp kept, just no latency hiding here).  Weave where clean, collapse where not.
+    _osr = getattr(self.parentWriter.states, "subtileFoldOperandScaleRegs", set())
+    def _clearOS(_b):
+      return _b >= 0 and _b % 2 == 0 and all((_b + _k) not in _osr for _k in range(4))
+    _weaveActive = bool(getattr(self.parentWriter.states, "subtileDistFoldWeave", False))
+    _stagingClean = (len({sumIdx0, sumIdx1, partnerSumIdx0, partnerSumIdx1}) == 4
+                     and all(_clearOS(_b) for _b in (sumIdx0, sumIdx1, partnerSumIdx0, partnerSumIdx1)))
+    if __import__("os").environ.get("FOLD_FORCE_COLLAPSE"):
+      _stagingClean = False   # DIAG: force every coalesce to collapse (keep suppression+recompute on)
+    if _weaveActive and foldCvtInterleave and not _stagingClean:
+      foldCvtInterleave = False   # no clean dead cvt-input home -> collapse (do not relocate MFMAs here)
+      if __import__("os").environ.get("VALLEY_SCRATCH_DIAG"):
+        __import__("sys").stderr.write(
+          f"[FOLD_WEAVE_COLLAPSE] windows {sorted({sumIdx0, sumIdx1, partnerSumIdx0, partnerSumIdx1})} "
+          f"overlap operand/scale -> monolithic store\n")
+
     COALESCE_VALUC_WINDOW = 4
     # batchB's packed data and the blended store src reuse batchA's dead ValuC slots
     # (vCoalescePack=sumIdx0, vCoalesceStoreData=sumIdx1) on BOTH paths -- zero VGPR cost.  The
@@ -4814,15 +4998,66 @@ class GlobalWriteBatchWriter:
       f"(sumIdx0={sumIdx0}, sumIdx1={sumIdx1})"
     vCoalescePack       = sumIdx0   # batchA sba0's 4 dead ValuC slots  -> batchB packed data
     vCoalesceStoreData  = sumIdx1   # batchA sba1's 4 dead ValuC slots  -> blended store src
-    # PROTOTYPE (weave distribution): on the weave path use dedicated genuinely-free quads for the
-    # blend output and batchB pack instead of the ValuC slots, so they don't alias the live woven
-    # terminal-MFMA operands (which collapses the weave to one cluster; see _planCapturedTerminalMfmas).
-    _dedSD = getattr(self.cvtVgprStruct, "vgprCoalesceStoreData", -1)
-    _dedPk = getattr(self.cvtVgprStruct, "vgprCoalescePack2", -1)
-    if foldCvtInterleave and _dedSD >= 0:
-      vCoalesceStoreData = _dedSD
-    if foldCvtInterleave and _dedPk >= 0:
-      vCoalescePack = _dedPk
+    # Valley scratch (weave distribution): on the convert-interleave weave path, draw the batchB
+    # pack (vCoalescePack) and the blended store src (vCoalesceStoreData) from STAGING windows that
+    # are provably RETIRED for the rest of this batch (last element < curElementIdx-3), instead of
+    # batchA's OWN slots.  batchA's slots are reloaded by a later tile's v_accvgpr_read (the cycling
+    # staging working set); the weave planner's clobber guard then refuses to relocate the terminal
+    # MFMA whose reloaded staging the store overwrites -> the weave collapses to one cluster.  A
+    # never-reloaded window carries no such future conflict, so the terminal MFMAs stay movable and
+    # the weave stays DISTRIBUTED.  Register-neutral (dead staging, no fresh VGPRs).  Falls back to
+    # the batchA ValuC reuse above when the valley cannot supply two disjoint quads (correct,
+    # locally un-woven -- the fold's write-amp win is kept).
+    # Draw the blend/pack scratch from the free headroom -- but ONLY inside the full-tile fused-store
+    # owner (subtileFusedFullTileStore), where the no-lend layout puts staging HIGH. There both the
+    # FUSED (woven) and its PLAIN fallback copy need the headroom scratch (ValuC-reuse would write a
+    # LIVE high-staging window: GPU-verified collision v220-227 in staging v220-235). The StreamK
+    # partial/fixup/non-owner store is NOT no-lend (staging stays LOW), so it keeps the original
+    # ValuC-reuse (collapsed, correct); applying no-lend/high-scratch there is what corrupts it
+    # (GPU-verified: SK0 passes, SK3 fixup arm NaN). Gate on the owner flag so the two don't mix.
+    # Gate on subtileDistFoldActive, NOT subtileFusedFullTileStore: the full-tile flag is True for
+    # the StreamK owner store too, but under StreamK>0 that owner reads/accumulates workspace
+    # partials and the policy keeps it on the ORIGINAL partial-lend (staging LOW, collapsed). Only
+    # when the planner selected the distributed no-lend layout (StreamK off) is the staging HIGH and
+    # the headroom valley scratch safe; otherwise fall through to ValuC-reuse (correct, collapsed).
+    # When the weave relocates terminal MFMAs into this store, the batchA pack vPack=vgprBf16Temp
+    # sits in the LOW operand region and a relocated MFMA reads it as an A-operand (GPU-verified NaN:
+    # pack at v32 clobbered the operand v[32:35] a woven MFMA reads).  So under the weave the valley
+    # must also supply vPack from operand/scale-disjoint headroom (develop uses a dedicated high pack
+    # ring for exactly this).  needVPack is the weave gate: off the weave, vgprBf16Temp is dead by
+    # store time and stays as-is.
+    _foldWeaveStaging = False
+    self._coalesceScratchGrabbed = []   # pure staging reuse -> nothing is checked out of the pool
+    # When we weave (foldCvtInterleave survived the _stagingClean gate above), draw ALL store scratch
+    # from this coalesce's own dead cvt-input windows -- no dedicated regs, no headroom checkout, no
+    # VGPR growth on the 255/256 ceiling tile.  Guaranteed clean because foldCvtInterleave is only
+    # True here when _stagingClean held:
+    #   vPack        = sumIdx0        (batchA packed in-place: cvt reads sumIdx0/1 -> writes sumIdx0)
+    #   vCoalescePack= partnerSumIdx0 (batchB packed in-place)
+    #   vCoalesceStoreData = partnerSumIdx1 (blended store src; dead after the batchB packs read it)
+    #   vPermAddr/vAddrScratch/vVoff/vBlend = sumIdx1 (batchA's 2nd window, dead after its packs),
+    #       the lane-math RE-DERIVED here (constant mask below) rather than carried in a dedicated reg.
+    if _weaveActive and foldCvtInterleave:
+      vPack              = sumIdx0
+      vCoalescePack      = partnerSumIdx0
+      vCoalesceStoreData = partnerSumIdx1
+      vPermAddr          = sumIdx1 + 0
+      vAddrScratch       = sumIdx1 + 1
+      vVoff              = sumIdx1 + 2
+      vBlend             = sumIdx1 + 3
+      _foldWeaveStaging  = True
+      if __import__("os").environ.get("VALLEY_SCRATCH_DIAG"):
+        __import__("sys").stderr.write(
+          f"[FOLD_WEAVE_STAGING] vPack={vPack} pack={vCoalescePack} storeData={vCoalesceStoreData} "
+          f"addr=[{sumIdx1}:{sumIdx1+4})\n")
+    module.addComment0(f"DPP coalesce tt0={tt0}: scratch="
+                       f"{'WEAVE_STAGING' if _foldWeaveStaging else 'ValuC-reuse(collapsed)'} "
+                       f"vPack=v{vPack} pack=v{vCoalescePack} storeData=v{vCoalesceStoreData}")
+    # Invariant on the FINAL chosen scratch windows (valley or ValuC reuse): 2-aligned + disjoint.
+    assert vCoalescePack % 2 == 0 and vCoalesceStoreData % 2 == 0 \
+           and abs(vCoalesceStoreData - vCoalescePack) >= COALESCE_VALUC_WINDOW, \
+      f"coalesce scratch needs 2-aligned, disjoint {COALESCE_VALUC_WINDOW}-reg windows " \
+      f"(pack={vCoalescePack}, storeData={vCoalesceStoreData})"
     if foldCvtInterleave:
       phase1Mod = Module("16bitSubtileCoalescePhase1")
       phase2Mod = Module("16bitSubtileCoalescePhase2")
@@ -4876,6 +5111,29 @@ class GlobalWriteBatchWriter:
     bpeCurr = self.parentWriter.states.bpeCexternal
     bpeDest = self.parentWriter.states.bpeCexternalGSU1
     addrScaleShift = int(log2(bpeCurr // bpeDest)) if bpeCurr > bpeDest else 0
+    # Weave-staging: vPermAddr now lives in a per-batch staging slot (sumIdx1+0), not the hoisted
+    # dedicated reg (which is suppressed under the weave so its one write cannot clobber an operand).
+    # Recompute the (lane_group&1)*12-row byte delta here via a CONSTANT lane mask instead of the
+    # 6-instruction Serial-derived chain: the delta is 24B exactly for permlane16 lane-groups {1,3}
+    # (lanes 16-31 and 48-63), 0 otherwise -- i.e. a fixed 0xFFFF0000FFFF0000 wave mask.  VCC is
+    # volatile (reloaded per blend just below), so staging the mask through tmpS23 and selecting
+    # 0 vs 24 is correct and self-contained -- 3 effective ops (mask mov + VCC load + cndmask).
+    # Recompute whenever the weave is active (subtileDistFoldWeave): the hoisted dedicated vPermAddr
+    # write is suppressed under the weave (emitSubtileStoreLaneMath) because that single write lands
+    # on an operand reg a post-store MFMA reads.  On the staging path vPermAddr is a staging slot; on
+    # a non-staging fallback it is the dedicated reg -- either way it must be (re)produced here.
+    _weaveActive = bool(getattr(self.parentWriter.states, "subtileDistFoldWeave", False))
+    if (_foldWeaveStaging or _weaveActive) and permlane16:
+      _rbDelta = 12 * bpeDest
+      phase2Mod.add(SMovB32(dst=sgpr(self.tmpS23), src=hex(0xFFFF0000),
+                         comment="row-delta mask lo32: lanes 16-31 -> group&1==1"))
+      if self.laneSGPRC >= 2:
+        phase2Mod.add(SMovB32(dst=sgpr(self.tmpS23 + 1), src=hex(0xFFFF0000),
+                           comment="row-delta mask hi32: lanes 48-63 -> group&1==1"))
+      phase2Mod.add(self.getEdgeMovInstType()(VCC(), sgpr(self.tmpS23, self.laneSGPRC),
+                       "row-delta select mask -> VCC"))
+      phase2Mod.add(VCndMaskB32(dst=vgpr(vPermAddr), src0=0, src1=_rbDelta, src2=VCC(),
+                             comment=f"(lane_group&1)*{_rbDelta}B row-byte delta via constant mask"))
     vRowDelta = vPermAddr if permlane16 else vLGDelta
     deltaStr  = "(lane_group&1)*12rows" if permlane16 else "lane_group*8"
     if addrScaleShift:
@@ -5021,20 +5279,25 @@ class GlobalWriteBatchWriter:
       emitCoalescedStore(evenPerm=[1,1,3,3], oddPerm=[1,1,3,3], tag=f"odd-cols tt0={tt0}")
 
     if foldCvtInterleave:
-      # Assemble Phase1(converts) -> convert-gap -> Phase2(assembly + coalesced stores) under
-      # the outer module.  The convert-gap is a top-level "PlsinGap_" module (matched by
-      # _interleaveStoreConvertIntoGapMfmas); gap B stays nested inside Phase2 with the
-      # "PlsinCoalesceGap_" prefix (NOT matched by the convert interleaver).  Register the
-      # convert-gap in the capture's "gaps" list with role="cvt" and anchor it at the last
-      # convert so the planner measures anchor->consumer cycles; it is left EMPTY here --
-      # _planCapturedTerminalMfmas moves the bounded quota of terminal MFMAs into it.
+      # Assemble Phase1(converts) -> gap -> Phase2(assembly + coalesced stores) under the outer
+      # module.  The gap is a top-level "PlsinGap_" module (matched by
+      # _interleaveStoreConvertIntoGapMfmas) placed between the converts and the stores, anchored
+      # at the last convert -- EXACTLY the position and mechanism the plain woven store
+      # (_emit16bitSubtilePairedStoreWoven) uses: it is registered in the pair's SINGLE "gap" slot
+      # (pair["gap"]/pair["gapAnchor"]), so the planner relocates terminal MFMAs into it through the
+      # same develop candidate path -- the weave lands in the same gap location relative to develop
+      # rather than a fold-specific convert-gap list.  Left EMPTY here; _planCapturedTerminalMfmas
+      # fills it.  gap B (between the two coalesced stores) stays on the pair's "gaps" list and is
+      # NOT a relocation target (see _captureCoalesceGap) -- develop's candidate code reads only
+      # pair["gap"], so gap B is ignored.
       module.add(phase1Mod)
       capture = self._weaveCapturePair(weavePairB)
-      if capture is not None:
+      _foldWeave = getattr(self.parentWriter.states, "subtileDistFoldWeave", False)
+      if capture is not None and _foldWeave:
         p1flat = list(phase1Mod.flatitems())
         cvtGap = Module(f"PlsinGap_foldcvt_pair{weavePairB}")
-        capture.setdefault("gaps", []).append(
-          {"gap": cvtGap, "gapAnchor": p1flat[-1] if p1flat else None, "role": "cvt"})
+        capture["gap"] = cvtGap
+        capture["gapAnchor"] = p1flat[-1] if p1flat else None
         module.add(cvtGap)
       module.add(phase2Mod)
       for sub in (phase1Mod, phase2Mod):
@@ -5043,6 +5306,11 @@ class GlobalWriteBatchWriter:
 
     assert not any(isinstance(i, SBarrier) for i in module.flatitems()), \
       "DPP coalesce must be barrier-free (no s_barrier in the MFMA-interleaved store)"
+    # Release the emit-time blend/pack scratch quads (grabbed high in _coalesceValleyScratch) now
+    # that this coalesce's stores have read them -- the next coalesce re-grabs the same headroom.
+    for _sg in getattr(self, "_coalesceScratchGrabbed", []):
+      self.parentWriter.vgprPool.checkIn(_sg)
+    self._coalesceScratchGrabbed = []
     return module
 
   def _emitGuardedPairedNoCoalesce(self, storeCodeModule, sba0Idx: int, sba1Idx: int, prefixOffset: int, blockIdxN: int, forceSlc: bool = False):
