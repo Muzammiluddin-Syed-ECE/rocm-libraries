@@ -5426,7 +5426,6 @@ class LogicalScheduler:
         """
         from .InstructionScheduler import (
             appendC1ScaleShadowReads,
-            deferBalancedCurrentCellWait,
             dropEntryScaleReads,
             guardExitOverwriteReread,
             insertPrefetchedScaleCopies,
@@ -5766,7 +5765,6 @@ class LogicalScheduler:
                 and self.config.dualPeriodScale):
             dropDominatedLgkmWaits(module)
         if self.halfDisjoint and label.startswith("MAINLOOP"):
-            deferBalancedCurrentCellWait(module)
             issueSaluFirst(module)
             keepValuBehindLeader(module)
         return module

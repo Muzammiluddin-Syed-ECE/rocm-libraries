@@ -5249,106 +5249,6 @@ class TestHalfDisjointBalance:
         s.build_nll()
 
 
-class TestDeferBalancedCurrentCellWait:
-    """Balanced current-cell reads leave the partition-0 prefix and wait at their consumer."""
-
-    @staticmethod
-    def _parts():
-        from rocisa.container import DSModifiers, vgpr
-        from rocisa.enum import InstType
-        from rocisa.instruction import DSLoadB128, MXMFMAInstruction, SBarrier, SWaitCnt
-
-        def mfma(a, comment):
-            return MXMFMAInstruction(
-                instType=InstType.INST_F32, accType=InstType.INST_F32,
-                variant=[16, 16, 128], acc=vgpr(0, 4),
-                a=vgpr(a, 8), b=vgpr(84, 8),
-                mxsa=vgpr(17), mxsb=vgpr(18), comment=comment)
-
-        def read(dst, src, comment):
-            return DSLoadB128(dst=vgpr(dst, 4), src=vgpr(src),
-                              ds=DSModifiers(offset=0), comment=comment)
-
-        def drain(comment):
-            return SWaitCnt(dscnt=0, comment=comment)
-
-        return mfma, read, drain, SBarrier, SWaitCnt
-
-    def _body(self, other_prefix_read=False):
-        from rocisa.code import Module
-        mfma, read, drain, SBarrier, SWaitCnt = self._parts()
-        body = [drain("head drain"), SWaitCnt(vlcnt=18, comment="top vmcnt"),
-                SBarrier(comment="top barrier"),
-                read(108, 2, "A tile 3 low; balanced current-cell"),
-                read(112, 4, "A tile 3 high; balanced current-cell")]
-        if other_prefix_read:
-            body.append(read(200, 7, "B current"))
-        body += [drain("prefix drain"), mfma(20, "M0")]
-        for n in range(1, 10):
-            if n in (2, 3, 6):
-                body.append(read(40 + 4 * n, 7, f"next {n}"))
-            body.append(mfma(108 if n == 8 else 20, f"M{n}"))
-        module = Module("MAINLOOP")
-        for inst in body:
-            module.add(inst)
-        return module
-
-    def test_barrier_returns_behind_m0_and_reads_spread(self):
-        from tensilelite.Components.Subtile.InstructionScheduler import (
-            deferBalancedCurrentCellWait)
-        module = self._body()
-        assert deferBalancedCurrentCellWait(module)
-        assert _labels(module) == [
-            "head drain", "M0", "top vmcnt", "top barrier", "M1", "next 2", "M2",
-            "A tile 3 low; balanced current-cell", "next 3", "M3",
-            "A tile 3 high; balanced current-cell", "M4",
-            "M5", "next 6", "M6", "M7", "Wait for balanced current-cell LR", "M8", "M9"]
-        wait = [x for x in module.flatitems()
-                if getattr(x, "comment", "") == "Wait for balanced current-cell LR"]
-        assert wait[0].dscnt == 1
-
-    def test_drain_stays_for_other_prefix_reads(self):
-        from tensilelite.Components.Subtile.InstructionScheduler import (
-            deferBalancedCurrentCellWait)
-        module = self._body(other_prefix_read=True)
-        assert deferBalancedCurrentCellWait(module)
-        labels = _labels(module)
-        assert labels[:6] == ["head drain", "top vmcnt", "top barrier", "B current",
-                              "prefix drain", "M0"]
-        assert labels.index("Wait for balanced current-cell LR") == labels.index("M8") - 1
-        assert labels.index("A tile 3 low; balanced current-cell") > labels.index("M1")
-
-    def test_no_marked_reads_is_a_no_op(self):
-        from rocisa.code import Module
-        from tensilelite.Components.Subtile.InstructionScheduler import (
-            deferBalancedCurrentCellWait)
-        mfma, read, drain, SBarrier, SWaitCnt = self._parts()
-        module = Module("MAINLOOP")
-        for inst in [SBarrier(comment="b"), read(108, 2, "plain"), drain("d"), mfma(108, "M0")]:
-            module.add(inst)
-        before = _labels(module)
-        assert not deferBalancedCurrentCellWait(module)
-        assert _labels(module) == before
-
-    def test_reads_stay_ahead_of_an_address_write(self):
-        from rocisa.code import Module
-        from rocisa.container import vgpr
-        from rocisa.instruction import VXorB32
-        from tensilelite.Components.Subtile.InstructionScheduler import (
-            deferBalancedCurrentCellWait)
-        module = self._body()
-        items = list(module.flatitems())
-        swap = VXorB32(dst=vgpr(2), src0=vgpr(2), src1=vgpr(3), comment="swap A")
-        at = _labels(module).index("M1")
-        items.insert(at, swap)
-        rebuilt = Module("MAINLOOP")
-        for inst in items:
-            rebuilt.add(inst)
-        assert deferBalancedCurrentCellWait(rebuilt)
-        labels = _labels(rebuilt)
-        assert labels.index("A tile 3 low; balanced current-cell") < labels.index("swap A")
-
-
 class TestFirstConsumerRank:
     """The emit-identity rank is the MFMA ordinal of the next consumer.
 
@@ -8046,8 +7946,30 @@ class TestRingWalkChoice:
 class TestInsertRingConsumerWaits:
     """A ring body retires each ds_read before the first MFMA that reads its destination."""
 
+    @staticmethod
+    def _parts():
+        from rocisa.container import DSModifiers, vgpr
+        from rocisa.enum import InstType
+        from rocisa.instruction import DSLoadB128, MXMFMAInstruction, SBarrier, SWaitCnt
+
+        def mfma(a, comment):
+            return MXMFMAInstruction(
+                instType=InstType.INST_F32, accType=InstType.INST_F32,
+                variant=[16, 16, 128], acc=vgpr(0, 4),
+                a=vgpr(a, 8), b=vgpr(84, 8),
+                mxsa=vgpr(17), mxsb=vgpr(18), comment=comment)
+
+        def read(dst, src, comment):
+            return DSLoadB128(dst=vgpr(dst, 4), src=vgpr(src),
+                              ds=DSModifiers(offset=0), comment=comment)
+
+        def drain(comment):
+            return SWaitCnt(dscnt=0, comment=comment)
+
+        return mfma, read, drain, SBarrier, SWaitCnt
+
     def test_wait_counts_the_ops_behind_the_read(self):
-        mfma, read, drain, _SBarrier, SWaitCnt = TestDeferBalancedCurrentCellWait._parts()
+        mfma, read, drain, _SBarrier, SWaitCnt = TestInsertRingConsumerWaits._parts()
         from tensilelite.Components.Subtile.InstructionScheduler import (
             insertRingConsumerWaits)
         module = Module("MAINLOOP")
@@ -8062,7 +7984,7 @@ class TestInsertRingConsumerWaits:
         assert wait[0].dscnt == 1
 
     def test_existing_wait_covers_the_read(self):
-        mfma, read, drain, _SBarrier, SWaitCnt = TestDeferBalancedCurrentCellWait._parts()
+        mfma, read, drain, _SBarrier, SWaitCnt = TestInsertRingConsumerWaits._parts()
         from tensilelite.Components.Subtile.InstructionScheduler import (
             insertRingConsumerWaits)
         module = Module("MAINLOOP")
