@@ -88,8 +88,9 @@ class RingHalf:
     """One half's gaps. Gap g follows the half's MFMA g.
 
     barrierGap opens the half. loadGaps lists, in order, the gaps a load may take.
-    readBlocked holds gaps no ds_read may take, and reserved the ds_reads a gap
-    already holds (scale refreshes placed by the shadow plan).
+    readBlocked holds gaps no ds_read may take, reserved the ds_reads a gap
+    already holds (scale refreshes placed by the shadow plan) and busy the other
+    issue slots a gap already fills (waits and the barrier).
     """
     gaps: int
     barrierGap: int
@@ -98,6 +99,7 @@ class RingHalf:
     reads: List[RingRead]
     readBlocked: Set[int] = field(default_factory=set)
     reserved: Dict[int, int] = field(default_factory=dict)
+    busy: Dict[int, int] = field(default_factory=dict)
     barrierRead: bool = True
     readsPerGap: Optional[int] = 2
 
@@ -195,12 +197,10 @@ def ringReadTargets(half: RingHalf, loadTargets: Sequence[int]) -> List[RingRead
     def free(g):
         if g in half.readBlocked:
             return 0
-        room = cap
-        if half.readsPerGap is not None:
-            # m0 can take the slot no ds_read may; its load and the reads share the rest.
-            room = min(cap, RING_GAP_SLOTS - 2 * loadsAt[g] if g in loadSet
-                       else RING_GAP_SLOTS - 1)
-        return room - count.get(g, 0)
+        # An m0 write or a placed wait can take the slot no ds_read may; each load
+        # takes two slots and the reads share the rest.
+        taken = half.busy.get(g, 0) + 2 * loadsAt.get(g, 0)
+        return min(cap, RING_GAP_SLOTS - max(1, taken)) - count.get(g, 0)
 
     if half.barrierRead and reads:
         heads = {}

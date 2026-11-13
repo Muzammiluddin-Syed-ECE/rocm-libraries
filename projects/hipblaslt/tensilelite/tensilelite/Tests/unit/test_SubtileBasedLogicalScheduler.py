@@ -7497,8 +7497,23 @@ class TestRingPlacement:
                             barrierRead=False, readsPerGap=readsPerGap)
         reads = ringReadTargets(half(4), [1, 2])
         assert Counter(read.target for read in reads) == {1: 3, 2: 3}
-        # The dense rung has no cap.
-        assert Counter(read.target for read in ringReadTargets(half(None), [1, 2])) == {1: 6}
+        # The dense rung keeps the slots too, and overfills a gap only past them.
+        assert Counter(read.target for read in ringReadTargets(half(None), [1, 2])) == {1: 3, 2: 3}
+        many = RingHalf(gaps=4, barrierGap=0, loadGaps=[1, 2], loadCount=2,
+                        reads=[RingRead(1, 2, c, f"r{c}") for c in range(8)],
+                        barrierRead=False, readsPerGap=None)
+        assert Counter(read.target for read in ringReadTargets(many, [1, 2])) == {1: 5, 2: 3}
+
+    def test_waits_and_the_barrier_take_read_slots(self):
+        from collections import Counter
+        from tensilelite.Components.Subtile.RingPlacement import (
+            RingHalf, RingRead, ringReadTargets)
+        # The barrier gap holds a wait and the barrier, so three reads; the fourth
+        # takes one of the load gap's three read slots.
+        half = RingHalf(gaps=4, barrierGap=0, loadGaps=[1], loadCount=1,
+                        reads=[RingRead(0, 1, c, f"r{c}") for c in range(4)],
+                        busy={0: 2}, barrierRead=False, readsPerGap=4)
+        assert Counter(read.target for read in ringReadTargets(half, [1])) == {0: 3, 1: 1}
 
     def test_ladder_relaxes_reads_then_lead_then_loads(self):
         from tensilelite.Components.Subtile.RingPlacement import RING_LADDER, RingRules

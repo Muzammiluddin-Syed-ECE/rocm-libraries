@@ -3985,6 +3985,7 @@ def _scheduleHalfDisjointHalf(
             gaps=intervals, barrierGap=firstInterval, loadGaps=loadGapList,
             loadCount=len(bundles), reads=reads, readBlocked=blocked,
             reserved={g: n for g, n in enumerate(shadowReads) if n},
+            busy={g: len(intervalInsts(g)) for g in range(intervals) if intervalInsts(g)},
             barrierRead=barrierRead, readsPerGap=ringRules.readsPerGap)
         ringReadTargets(half, loadTargets)
         loadTargets = ringLoadsClearOfReads(loadGapList, loadTargets, reads,
@@ -4109,8 +4110,36 @@ def _scheduleHalfDisjointHalf(
             if split[c][4]:
                 placer.placePath(split[c][4], startLimit=cellOpen[c])
 
+    def shareGap(bundle, start):
+        """Place an m0/load pair behind the load ahead of it in start's gap.
+
+        noM0WithBufferLoad keeps a second m0 out of a gap with a load, so a
+        load the ring targets at a shared gap would move on to the next free
+        gap and push every later load on, until the last ones stack in the
+        half's last gap. Every other rule still holds.
+        """
+        (setupMid, setup), (loadMid, load) = bundle
+        end = (start // spi + 1) * spi
+
+        def fits(pos, mid, inst):
+            lo, hi = placer.bounds(mid)
+            return (lo <= pos <= hi and not placer._placed[pos] and all(
+                v(placer, pos, inst) for v in placer._validators
+                if v != rules.noM0WithBufferLoad))
+
+        for setupPos in range(start, end):
+            if fits(setupPos, setupMid, setup):
+                loadPos = next((p for p in range(setupPos + 1, end)
+                                if fits(p, loadMid, load)), None)
+                if loadPos is not None:
+                    placer.place(setupPos, bundle[0])
+                    placer.place(loadPos, bundle[1])
+                    return True
+        return False
+
     def placeChained(targets):
         limit = opened
+        previous = None
         for bundle, target in zip(bundles, targets):
             start = max(limit, target * spi)
             # Address updates ahead of a request issue after the previous
@@ -4122,8 +4151,13 @@ def _scheduleHalfDisjointHalf(
                 placer.placePath(lead, startLimit=limit)
                 placer.window = None
                 start = max(start, max(placer._lastPos[mid] for mid, _ in lead) + 1)
-            placer.placePath(bundle, startLimit=start, atomicDtl=True)
+            shared = (ringRules.loadsPerGap != 1 and target == previous
+                      and start // spi == target and len(bundle) == 2
+                      and _isM0Update(bundle[0][1]) and shareGap(bundle, start))
+            if not shared:
+                placer.placePath(bundle, startLimit=start, atomicDtl=True)
             limit = max(placer._lastPos[mid] for mid, _ in bundle) + 1
+            previous = target
         if pending:
             placer.placePath(pending, startLimit=limit)
 
