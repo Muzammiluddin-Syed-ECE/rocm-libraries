@@ -1600,7 +1600,7 @@ def mainLoop(writer, kernel):
       grPlacement = (GRPlacementStrategy.BUNCHED if hasTDM
                      else GRPlacementStrategy.SPREAD)
       ringPlacement = (schedulerPartitionPrefetch
-                       and os.environ.get("TENSILE_MXFP8_RING", "0") == "1")
+                       and os.environ.get("TENSILE_MXFP8_RING", "1") != "0")
 
       def schedulerConfig(partitionOrder, ringPlacement=False):
         return MFMASchedulerConfig(
@@ -1686,7 +1686,12 @@ def mainLoop(writer, kernel):
   module.add(scheduler.emitMainAndExitLoops(writer, kernel, tensorParametersA, tensorParametersB))
   if ringPlacement:
     cfg = scheduler.config
-    print(f"[mxfp8-ring] {ringNote} tiles {cfg.numMFMATilesM}x{cfg.numMFMATilesN} "
+    steps = " ".join(f"{label}:{','.join(str(s) for s, _ in halves)}"
+                     for label, halves in scheduler._ringSteps.items())
+    whys = "; ".join(f"{label}[{h}] {why}" for label, halves in scheduler._ringSteps.items()
+                     for h, (_s, why) in enumerate(halves) if why)
+    print(f"[mxfp8-ring] {ringNote} steps {steps or '-'} relaxed-by {whys or '-'} "
+          f"tiles {cfg.numMFMATilesM}x{cfg.numMFMATilesN} "
           f"partitions {cfg.partitionSizesM}x{cfg.partitionSizesN} "
           f"kernel {writer.states.kernelName}", flush=True)
 

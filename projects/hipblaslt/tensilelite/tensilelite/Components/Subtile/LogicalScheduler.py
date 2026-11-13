@@ -1034,6 +1034,8 @@ class LogicalScheduler:
         # (tensor, atom tile start) -> half its GR issues in, or None when the
         # body keeps the uniform epoch cohorts.  Set by place_LRs.
         self._halfLoadHalf: Optional[Dict[Tuple[str, int], int]] = None
+        # MAINLOOP label -> (RING_LADDER rung, why the rung before failed) per half.
+        self._ringSteps: Dict[str, List[Tuple[int, str]]] = {}
 
     @property
     def halfDisjoint(self) -> bool:
@@ -1047,10 +1049,9 @@ class LogicalScheduler:
     def ringSkipReason(self) -> Optional[str]:
         """Why the ring placement does not apply, or None when it does.
 
-        The body must split into two halves of two partitions each (a 2x2 grid)
-        with equal MFMA counts, and neither half may have more A/B loads than
-        MFMA gaps. Anything tighter is for the placer to find out: a half it
-        cannot place raises RingInfeasible and the kernel keeps today's schedule.
+        Every half-disjoint dual-period body takes the ring, whatever its
+        partition grid: a half the placer cannot fit under one rung of
+        RING_LADDER moves on to the next.
         """
         cfg = self.config
         if not cfg.ringPlacement:
@@ -1059,13 +1060,6 @@ class LogicalScheduler:
             return "not half-disjoint"
         if not (cfg.uniformPgrEpoch and cfg.dualPeriodScale):
             return "not dual-period"
-        if cfg.numPartitionsM != 2 or cfg.numPartitionsN != 2:
-            return "not 2x2 partitions"
-        mfmas, loads, _reads = self.ringHalfCounts()
-        if mfmas[0] != mfmas[1]:
-            return f"half MFMAs {mfmas[0]}/{mfmas[1]}"
-        if max(loads) > mfmas[0]:
-            return f"{max(loads)} loads in {mfmas[0]} MFMAs"
         return None
 
     def ringHalfCounts(self) -> Tuple[List[int], List[int], List[int]]:
@@ -5541,13 +5535,15 @@ class LogicalScheduler:
         half_cells = {}
         ring = bool(schedule and label.startswith("MAINLOOP") and self.config.ringPlacement
                     and self.ringSkipReason() is None)
+        if ring:
+            self._ringSteps[label] = []
         if (schedule and self.halfDisjoint and label.startswith("MAINLOOP")
                 and injectAfterPartition is None and injectBeforeSlot is None):
             numP = len(emitted_3d)
             for half in (range(numP // 2), range(numP // 2, numP)):
                 cells = [(pi, k) for pi in half
                          for k in range(len(emitted_3d[pi]))]
-                if len(half) > 1 and all(
+                if (len(half) > 1 or ring) and all(
                         any(em.opType == "mfma" for em in emitted_3d[pi][k])
                         for pi, k in cells):
                     for cell in cells:
@@ -5601,7 +5597,7 @@ class LogicalScheduler:
                             scaleShadows=(
                                 shadow_entries if pi in shadow_tail else None),
                             cellComments=markers.items(),
-                            ring=ring))
+                            ring=ring, ringSteps=self._ringSteps.get(label)))
                         body_mfma_base += sum(
                             len(em.instructions)
                             for group_list in group_lists
