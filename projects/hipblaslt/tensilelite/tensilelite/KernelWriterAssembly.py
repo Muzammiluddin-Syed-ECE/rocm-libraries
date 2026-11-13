@@ -16479,29 +16479,20 @@ class KernelWriterAssembly(KernelWriter):
     # fits onto them and the accvgpr_read overwrites the scale with f32 acc data; the woven MFMA then
     # reads acc data as its scale -> +Inf -> bf16 NaN (GPU single-step trace: accvgpr_read v152
     # clobbers scaleA 0x7e7e7d7d).  The tile-id liveness can't see this (the scales live in holes it
-    # marks dead), so reserve the AUTHORITATIVE scale-tile registers -- states.mxsa/mxsb.tileInfo
-    # .vgprTiles, the exact dests the scale ds_reads write (SubtileScaleEmit) -- as Unavailable so
-    # staging anchors clear of them.  Restored before the lent-tile reclaim at store teardown.
+    # marks dead), and the scale-tile structures (mxsa/mxsb.tileInfo) no longer enumerate those regs
+    # at store time, so the only set that still names every operand/scale tile register here is
+    # subtileFoldOperandScaleRegs.  Reserve every such reg the lend just made Available (live last-K
+    # operands stay InUse and are skipped), so staging anchors above them; restored before the lent-
+    # tile reclaim at store teardown.  The DPP-coalesce scratch also draws from these holes, so on a
+    # shape tighter than the holes allow it falls back to its ValuC-reuse (collapsed-but-correct) path
+    # at that element rather than corrupting a live scale.
     if _foldActiveDed and bool(getattr(self.states, "subtileDistFoldWeave", False)):
-      # The last-K MXSA/MXSB scales the woven MFMAs read physically occupy registers that the
-      # scale-tile structures no longer track at store time -- some are dead K=0 operand holes the
-      # loop reused for the last-K scale ds_read.  The only set that still enumerates every operand/
-      # scale tile register at store time is subtileFoldOperandScaleRegs.  Reserve every such reg
-      # that the fold lend just freed (Available): the live last-K operands are still InUse and are
-      # skipped; the freed regs that held live scales are now held so the per-element acc-staging
-      # (setupStoreElementsForBatch) anchors above them.  The DPP-coalesce scratch, which also draws
-      # from these holes, then falls back to its ValuC-reuse path where a hole is unavailable
-      # (collapsed-but-correct at that element) rather than corrupting a live scale.
       _osr = getattr(self.states, "subtileFoldOperandScaleRegs", set()) or set()
       _vpool = self.vgprPool.getPool()
       for _r in sorted(_osr):
         if _r < len(_vpool) and _vpool[_r].status == RegisterPool.Status.Available:
           self.vgprPool.remove(_r, 1, tag="weaveScaleLive")
           _weaveScaleReserved.append(_r)
-      if __import__("os").environ.get("WEAVE_SCALE_DIAG"):
-        __import__("sys").stderr.write(
-          f"[WEAVE_SCALE_RESERVE3] osr={len(_osr)} reserved={_weaveScaleReserved[:40]} "
-          f"v152_167_reserved={[r for r in range(152,168) if r in _weaveScaleReserved]}\n")
 
     # --- NonEdge guard SGPRs (normally allocated at post-loop L5159-5165, after
     # mainLoop). Allocate them NLL-locally from the drain-era pool and undefine

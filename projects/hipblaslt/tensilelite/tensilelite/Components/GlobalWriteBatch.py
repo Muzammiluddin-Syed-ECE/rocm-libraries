@@ -4973,14 +4973,8 @@ class GlobalWriteBatchWriter:
     _weaveActive = bool(getattr(self.parentWriter.states, "subtileDistFoldWeave", False))
     _stagingClean = (len({sumIdx0, sumIdx1, partnerSumIdx0, partnerSumIdx1}) == 4
                      and all(_clearOS(_b) for _b in (sumIdx0, sumIdx1, partnerSumIdx0, partnerSumIdx1)))
-    if __import__("os").environ.get("FOLD_FORCE_COLLAPSE"):
-      _stagingClean = False   # DIAG: force every coalesce to collapse (keep suppression+recompute on)
     if _weaveActive and foldCvtInterleave and not _stagingClean:
       foldCvtInterleave = False   # no clean dead cvt-input home -> collapse (do not relocate MFMAs here)
-      if __import__("os").environ.get("VALLEY_SCRATCH_DIAG"):
-        __import__("sys").stderr.write(
-          f"[FOLD_WEAVE_COLLAPSE] windows {sorted({sumIdx0, sumIdx1, partnerSumIdx0, partnerSumIdx1})} "
-          f"overlap operand/scale -> monolithic store\n")
 
     COALESCE_VALUC_WINDOW = 4
     # batchB's packed data and the blended store src reuse batchA's dead ValuC slots
@@ -5046,10 +5040,6 @@ class GlobalWriteBatchWriter:
       vVoff              = sumIdx1 + 2
       vBlend             = sumIdx1 + 3
       _foldWeaveStaging  = True
-      if __import__("os").environ.get("VALLEY_SCRATCH_DIAG"):
-        __import__("sys").stderr.write(
-          f"[FOLD_WEAVE_STAGING] vPack={vPack} pack={vCoalescePack} storeData={vCoalesceStoreData} "
-          f"addr=[{sumIdx1}:{sumIdx1+4})\n")
     module.addComment0(f"DPP coalesce tt0={tt0}: scratch="
                        f"{'WEAVE_STAGING' if _foldWeaveStaging else 'ValuC-reuse(collapsed)'} "
                        f"vPack=v{vPack} pack=v{vCoalescePack} storeData=v{vCoalesceStoreData}")

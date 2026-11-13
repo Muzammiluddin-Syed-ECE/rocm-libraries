@@ -4928,7 +4928,6 @@ class LogicalScheduler:
         """
         self._foldScratchHoles = []   # dead K=0 holes for the DPP coalesce scratch (fold path only)
         self._foldOperandScaleRegs = set()  # all A/B/MXSA/MXSB tile regs; scratch must avoid these
-        self._foldScaleOnlyRegs = set()  # MXSA/MXSB tile regs only; staging must anchor above these
         self._distFoldActive = False  # no-lend selector (staging HIGH); StreamK off unless SK3_NOLEND
         self._distFoldValley = False  # valley blend-scratch gate;            StreamK off unless SK3_VALLEY
         self._distFoldWeave  = False  # gap-registration weave relocation;    StreamK off unless SK3_WEAVE
@@ -5039,22 +5038,6 @@ class LogicalScheduler:
                 for _b, _sz in self._operandLendVgprs(None):
                     _osr.update(range(_b, _b + _sz))
                 self._foldOperandScaleRegs = _osr
-                # Scale-only subset (MXSA/MXSB tiles).  The weave relocates last-K MFMAs that READ
-                # these scale tiles into the store gaps, so the fused-store ValuC staging must anchor
-                # ABOVE them: if a first-fit staging checkout lands on a freed scale reg, the fold
-                # epilogue's own accvgpr_read overwrites that scale with acc data, and the relocated
-                # MFMA then reads acc-staging data as its scale -> +/-Inf -> NaN (GPU single-step-trace
-                # verified: accvgpr_read v152 clobbers scaleA 0x7e7e7d7d, woven MFMA -> 0x7f800000).
-                # A/B holes are intentionally EXCLUDED here -- they stay lendable so the DPP coalesce
-                # scratch can still reuse them.  buildSubtileFusedStore reserves these across the
-                # ValuC checkout under the weave.
-                _scaleRegs = set()
-                for _tensor in ("SA", "SB"):
-                    for _tile in getattr(self, "vgprTiles" + _tensor, []):
-                        _rl = getattr(_tile, "regList", None)
-                        if _rl is not None and getattr(_rl, "is_vgpr", False) and _rl.indices:
-                            _scaleRegs.update(_rl.indices)
-                self._foldScaleOnlyRegs = _scaleRegs
                 if _env.get("SK3_DIAG"):
                     __import__("sys").stderr.write(
                         f"[SK3_BISECT] streamK={_sk} collapse={_collapse} nolend={_nolend} "
@@ -5240,9 +5223,6 @@ class LogicalScheduler:
         # Operand/scale tile registers the coalesce scratch must never overwrite (woven MFMAs read
         # the live MXSA/MXSB scales that sit in this range). Consumed by _coalesceValleyScratch.
         writer.states.subtileFoldOperandScaleRegs = getattr(self, "_foldOperandScaleRegs", set())
-        # MXSA/MXSB scale-tile registers only: reserved across the fused-store ValuC checkout under
-        # the weave so staging anchors above the live scales (prevents the accvgpr_read scale clobber).
-        writer.states.subtileFoldScaleOnlyRegs = getattr(self, "_foldScaleOnlyRegs", set())
         # Distributed-fold gate: the emitter's valley-scratch arm reads this so no-lend staging,
         # valley blend scratch and the gap-registration weave stay consistent (all on, or all off
         # under StreamK>0 where the owner's partial-accumulation store needs the collapsed baseline).
@@ -5282,13 +5262,9 @@ class LogicalScheduler:
                 # terminal MFMAs intact. Stock (no lease env) moves them here as before.
                 _leaseMode = bool(__import__("os").environ.get("WEAVE_PACKVALC")
                                   or __import__("os").environ.get("WEAVE_PACKFREE"))
-                # DIAG (WEAVE_NO_APPLY): register the inter-phase gaps (cvt-interleave +
-                # staging scratch stay) but relocate ZERO terminal MFMAs. Isolates the
-                # MFMA relocation from the fold's cvt-interleave/scratch as the NaN trigger.
-                _noApply = bool(__import__("os").environ.get("WEAVE_NO_APPLY"))
                 self._planCapturedTerminalMfmas(
                     fusedEmitted, writer.states.subtileWeaveCaptureInstances,
-                    storeModule, _mfmaLatency, applyMoves=(not _leaseMode) and not _noApply)
+                    storeModule, _mfmaLatency, applyMoves=not _leaseMode)
                 # EXPERIMENT (WEAVE_PACKFREE): a second emit pass that draws each eligible
                 # woven pair's pack scratch quad from the free-list lease computed above
                 # (retired operand VGPRs) instead of the dedicated pack ring. Re-emit with
@@ -5457,7 +5433,6 @@ class LogicalScheduler:
                 if written is None:
                     return pool     # an unreadable write could hit anything
                 writtenAfter |= written
-
         return clobbered
 
     @staticmethod
@@ -5594,13 +5569,6 @@ class LogicalScheduler:
         real single move on the final (lease-applied) store.
         """
         mfmaEms, allInsts = self._plsinTerminalMfmas(emitted_3d)
-        # DIAG (WEAVE_LATENCY_MULT): scale the MFMA->accvgpr-read separation the planner
-        # demands. The gap check counts INSTRUCTIONS as a cycle proxy; the fold fills gaps
-        # with cheap 1-cycle VALU, so a gap can pass on count yet be too tight in cycles.
-        # If a large mult drives the error back to the ~7e-5 floor, the NaN is this latency.
-        _latMult = __import__("os").environ.get("WEAVE_LATENCY_MULT")
-        if _latMult:
-            requiredCycles = int(requiredCycles * float(_latMult))
         if not allInsts or not captures or requiredCycles <= 0:
             return 0
         # All of a register's writers, in pool order. A block-major schedule puts
@@ -5935,15 +5903,6 @@ class LogicalScheduler:
                 f"[VALLEY_WEAVE] terminalMFMAs={_nAll} clobber_rejected={len(_clob)} "
                 f"after_clobber={_nAfterClob} after_plan_intersect={len(moved)} "
                 f"plans={len(plans)}\n")
-        # DIAG (WEAVE_APPLY_LIMIT): relocate only the first N terminal MFMAs (allInsts
-        # order) to bisect whether a single move already corrupts (systematic hazard) or
-        # it takes a specific count/position. Deterministic subset of `moved`.
-        _lim = __import__("os").environ.get("WEAVE_APPLY_LIMIT")
-        if _lim is not None:
-            _ordered = [id(p) for p in allInsts if id(p) in moved]
-            moved = set(_ordered[:int(_lim)])
-            __import__("sys").stderr.write(
-                f"[WEAVE_APPLY_LIMIT] capping relocations to {int(_lim)} of {len(_ordered)}\n")
         if not moved:
             return 0
 
