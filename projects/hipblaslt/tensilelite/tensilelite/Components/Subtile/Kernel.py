@@ -52,7 +52,6 @@ from rocisa.instruction import (
   Instruction, MacroInstruction,
   MFMAInstruction, MXMFMAInstruction, SMFMAInstruction,
   SAddCU32, SAddU32, SBarrier, SBranch,
-  SBitcmp1B32,
   SCBranchSCC0, SCBranchSCC1, SCBranchVCCNZ,
   SCmpEQU32, SCmpLeU32, SCSelectB32, SLShiftLeftB32, SLongBranchPositive,
   SMovB32, SMovB64, SMulI32, SNop,
@@ -1358,67 +1357,6 @@ def _emitMultiDUTailSrdRewind(writer, kernel, numUnroll, tiA, tiB, scaleTiA, sca
   return module
 
 
-def _emitDualPeriodTailScaleSrdAlignment(kernel, unrollIdx, scaleTiA, scaleTiB):
-  """Point the tail's own scale load at the right epoch on odd DU counts.
-
-  A dual-period scale epoch spans two data DepthU iterations, and the PGR2
-  schedule keeps scale loads two epochs ahead: each load advances the scale
-  SRD by one epoch, shrinks Srd+2 by the same amount, and flips the LDS write
-  half.  With L complete data-DUs the tail computes DU L, which lives in epoch
-  L//2, phase L%2.  At tail entry the LDS read half already holds epoch L//2,
-  prefetched by the mainloop (or the preloop when L <= 1).
-
-  Odd L: the SRDs name epoch (L+1)//2 and the write half equals the read
-  half.  Rewind one scale increment (restoring its num_records window) so the
-  tail's load refetches epoch L//2 into the half it reads -- the same bytes
-  already there.  The tail MFMAs encode phase 0, so emit_mask_k shifts each
-  scale dword down one phase on this path to select DU L.
-
-  Even L: the SRDs name epoch L//2 + 1, which lies past K, and the write half
-  is the one the tail does not read.  The tail's own scale load is therefore
-  dead: it lands outside the read half, and the tail consumes the prefetched
-  epoch L//2 at phase 0.  Nothing is rewound.  This holds only while the
-  two-epoch lead and the write-half flip do; the tail-scale semantic test
-  pins it.
-
-  The completed-DepthU parity is bit log2(DepthU) of global K.  The tail is
-  the final global K interval under both data-parallel and StreamK execution,
-  and StreamK starts every workgroup on a whole epoch (skKGranularity), so
-  global K parity equals the parity of this workgroup's DU count.
-  """
-  assert kernel["DepthU"] > 0 and \
-      kernel["DepthU"] & (kernel["DepthU"] - 1) == 0, \
-      "dual-period tail scale alignment requires a power-of-two DepthU"
-
-  module = Module("Dual-period tail scale SRD alignment")
-  aligned = Label("SubtileTailScaleSrdAligned", "")
-  phaseBit = kernel["DepthU"].bit_length() - 1
-  module.add(SBitcmp1B32(
-      src0=sgpr(f"SizesSum+{unrollIdx}"),
-      src1=phaseBit,
-      comment="dual-period tail: test completed-DepthU parity for scale SRDs"))
-  module.add(SCBranchSCC0(
-      labelName=aligned.getLabelName(),
-      comment="even completed DepthU count: tail reads the prefetched epoch, no rewind"))
-
-  for tc, ti in (("MXSA", scaleTiA), ("MXSB", scaleTiB)):
-    if ti is None:
-      continue
-    inc = int(ti.lrSubtileSize * ti.lrGlobalSubtileGrid[1])
-    module.add(SSubU32(
-        dst=sgpr(f"Srd{tc}+0"), src0=sgpr(f"Srd{tc}+0"), src1=inc,
-        comment=f"{tc}: rewind to odd-DU scale epoch"))
-    module.add(SSubBU32(
-        dst=sgpr(f"Srd{tc}+1"), src0=sgpr(f"Srd{tc}+1"), src1=0,
-        comment=f"{tc}: scale SRD rewind borrow"))
-    module.add(SAddU32(
-        dst=sgpr(f"Srd{tc}+2"), src0=sgpr(f"Srd{tc}+2"), src1=inc,
-        comment=f"{tc}: restore rewound num_records"))
-
-  module.add(aligned)
-  return module
-
-
 MXFP8_HALF_DISJOINT_ENV = "TENSILE_MXFP8_HALF_DISJOINT"
 
 
@@ -1716,9 +1654,6 @@ def mainLoop(writer, kernel):
         mxScaleTPs.append(tensorParametersB["MX"])
       if mxScaleTPs:
         module.add(writer.computeTailLoopSrdLimit(kernel, mxScaleTPs))
-      if kernel.get("_DualPeriodMXFP8"):
-        module.add(_emitDualPeriodTailScaleSrdAlignment(
-            kernel, writer.states.unrollIdx, scaleTiA, scaleTiB))
       if needTailSrdRewind:
         module.add(_emitMultiDUTailSrdRewind(
             writer, kernel, scheduler.config.numUnroll, tiA, tiB, scaleTiA, scaleTiB,

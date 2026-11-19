@@ -585,37 +585,24 @@ def test_vgpr_within_two_wave_slot_budget(base_src):
         "architectural VGPR %d exceeds the two-wave-slot budget (128)" % vgpr)
 
 
-def test_odd_phase_tail_rewinds_scale_srds_with_their_bounds(base_src):
-    align_start = base_src.index(
-        "dual-period tail: test completed-DepthU parity for scale SRDs")
-    align_end = base_src.index("label_SubtileTailScaleSrdAligned:", align_start)
-    tail_start = base_src.index("/* TAILLOOP */", align_end)
-    alignment = base_src[align_start:align_end]
+def test_tail_computes_from_the_prefetched_scale_epoch(base_src):
+    """The tail loads A/B but no scales, and leaves the scale SRDs alone.
 
-    parity_test = next(
-        ln for ln in base_src.splitlines()
-        if "dual-period tail: test completed-DepthU parity for scale SRDs" in ln)
-    assert parity_test.lstrip().startswith("s_bitcmp1_b32")
-    assert re.search(r",\s*7(?:\s|//)", parity_test), parity_test
-    assert "s_cbranch_scc0 label_SubtileTailScaleSrdAligned" in alignment
+    Its scales come from the epoch the loop already prefetched into the read
+    half, so nothing between the tail's skip branch and its first MFMA may
+    load through, rewind or re-bound a scale SRD."""
+    start = base_src.index("s_cbranch_scc1 label_SkipTailLoopL")
+    body = base_src.index("/* TAILLOOP start */", start)
+    end = base_src.index("v_mfma", body)
+    code = [_code(ln) for ln in base_src[start:end].splitlines()]
 
-    for tc in ("MXSA", "MXSB"):
-        rewind = next(
-            ln for ln in alignment.splitlines()
-            if f"{tc}: rewind to odd-DU scale epoch" in ln)
-        borrow = next(
-            ln for ln in alignment.splitlines()
-            if f"{tc}: scale SRD rewind borrow" in ln)
-        restore = next(
-            ln for ln in alignment.splitlines()
-            if f"{tc}: restore rewound num_records" in ln)
-        assert rewind.lstrip().startswith("s_sub_u32")
-        assert "256" in rewind
-        assert borrow.lstrip().startswith("s_subb_u32")
-        assert restore.lstrip().startswith("s_add_u32")
-        assert "256" in restore
-
-    assert align_start < align_end < tail_start
+    touches = [c for c in code if "SrdMXS" in c]
+    assert not touches, touches
+    for tc in ("A", "B"):
+        assert any(c.startswith("buffer_load")
+                   and f"s[sgprSrd{tc}:sgprSrd{tc}+3]" in c for c in code), tc
+    assert any(c.startswith("s_waitcnt vmcnt(0)") for c in code)
+    assert any(c.startswith("ds_read_b32") for c in code), "tail reads no scales"
 
 
 def _code(ln):

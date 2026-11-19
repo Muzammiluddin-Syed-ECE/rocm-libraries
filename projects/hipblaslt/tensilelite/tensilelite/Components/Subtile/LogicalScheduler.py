@@ -4626,7 +4626,15 @@ class LogicalScheduler:
         # pointers that GRIncOp advances. Without one between the uids, every
         # uid re-reads the first K-slice into the first buffer, and the later
         # K-steps below then read that same slice back.
+        # Dual-period scales load no tail epoch of their own. The PGR2 schedule
+        # keeps them two epochs ahead, so with L complete data-DUs the LDS read
+        # half already holds epoch L//2 at tail entry, which is where DU L lives
+        # (phase L%2, selected by MaskKOp). A tail load would land outside the
+        # read half on even L and would need its SRD rewound one epoch, with the
+        # num_records shrink undone, to refetch the same bytes on odd L.
         for gr in self._make_gr_all_tensors(0, all_tiles):
+            if cfg.dualPeriodScale and gr.tensor in ('SA', 'SB'):
+                continue
             if gr.unrollId > 0 and cfg.numUnroll.get(gr.tensor, 1) > 1:
                 preamble.append(GRIncOp(tensor=gr.tensor, unrollId=gr.unrollId,
                                         tightenLimit=True))
