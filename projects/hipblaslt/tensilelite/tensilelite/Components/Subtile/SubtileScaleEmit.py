@@ -53,6 +53,19 @@ from ...Common import isMxf4SubtilePath
 #            scale bodies).  In the copy for parity p tile t uses register
 #            (t+p)//2 and byte (t+p)%2 + 2*phase.
 #
+#   modtile  changes which tiles a wave owns in a dimension with W waves: wave
+#            w takes the (n-1) tiles from w*(n-1) on, whole swizzle groups that
+#            start on a group boundary, plus the single "mod" tile W*(n-1)+w;
+#            the mod tiles of all waves sit together at the end of the
+#            macrotile.  The pair part needs no parity handling at all; the
+#            mod tile's group dword is read aligned through a second address
+#            register and gets the one-register "perm" fix-up (waves with odd
+#            w own the second half of the shared group).  The ownership is
+#            realised in the global read (which rows a strip fetches), in the
+#            store addresses and in the edge guards; the LDS layout, the data
+#            local reads and the schedule are unchanged.  Dual-period kernels
+#            with a bf16 destination only.
+#
 # The mode is generator-internal and selected by TENSILE_ODD_SCALE_MODE
 # ("pertile" when unset); one value for both dimensions, or "<A>,<B>".
 #
@@ -63,9 +76,9 @@ from ...Common import isMxf4SubtilePath
 # dimension.  Its "perm" form is the general one with a single register: the
 # aligned read, then R = perm(src0=R, src1=R, sel), which for p=1 swaps the
 # two tiles' bytes ([b1, b0, b3, b2]) so the tile sits at bytes 0 and 2.
-ODD_SCALE_MODES = ("pertile", "perm", "bodies", "remap")
+ODD_SCALE_MODES = ("pertile", "perm", "bodies", "modtile", "remap")
 # modes that read one aligned dword per tile pair
-GROUP_READ_SCALE_MODES = ("perm", "bodies")
+GROUP_READ_SCALE_MODES = ("perm", "bodies", "modtile")
 ODD_SCALE_MODE_ENV = "TENSILE_ODD_SCALE_MODE"
 ODD_SCALE_ONE_TILE_MODE_ENV = "TENSILE_ODD_SCALE_ONE_TILE_MODE"
 SCALE_PERM_SEL_IDENTITY = 0x03020100
@@ -101,7 +114,46 @@ def requestedOddScaleMode(kernel, dim: int) -> str:
     return "pertile"      # not implemented
   if mode == "bodies" and kernel.get("PrefetchAcrossPersistent"):
     return "pertile"      # the per-NLL prefetch injection is not duplicated per body
+  if mode == "modtile":
+    # Needs several waves in the dimension (the mod tiles are what the waves
+    # share), the dual-period schedule (its scale reads always come as one
+    # event, so the mode never has to be withdrawn after the global-read
+    # setup is emitted) and the bf16 store, whose last odd tile already goes
+    # through the single-tile path.
+    pt = kernel["ProblemType"]
+    if int(kernel["MIWaveGroup"][dim]) < 2 or waveTiles < 3 or not kernel.get("_DualPeriodMXFP8") \
+        or not pt["DestDataType"].isBFloat16() or kernel.get("PrefetchAcrossPersistent"):
+      return "pertile"
   return mode
+
+
+def modTileDim(kernel, dim: int):
+  """(waves, tiles per wave) when dimension dim uses the "modtile" ownership, else None."""
+  try:
+    if not kernel.get("UseSubtileImpl") or not kernel["ProblemType"].get("MXBlock%s" % "AB"[dim], 0):
+      return None
+    if int(kernel["MIWaveTile"][dim]) % 2 == 0 or requestedOddScaleMode(kernel, dim) != "modtile":
+      return None
+  except (KeyError, TypeError, AttributeError):
+    return None
+  return int(kernel["MIWaveGroup"][dim]), int(kernel["MIWaveTile"][dim])
+
+
+def modTileOwnedTiles(waves: int, waveTiles: int, wave: int):
+  """Macrotile tile indices wave `wave` owns, in slot order (pair part, then the mod tile)."""
+  return [wave * (waveTiles - 1) + i for i in range(waveTiles - 1)] + [waves * (waveTiles - 1) + wave]
+
+
+def modTileValidRows(waves: int, waveTiles: int, wave: int, valid: int, tileRows: int = 16) -> int:
+  """Rows of a wave's slots that are in range when `valid` rows of the macrotile are, counted in slot order.
+
+  Slot validity is monotonic (the mod tiles lie behind every pair tile), so
+  one count per wave serves the guards and exec masks exactly as the
+  contiguous ownership's count does.
+  """
+  pair = min(max(valid - wave * (waveTiles - 1) * tileRows, 0), (waveTiles - 1) * tileRows)
+  mod = min(max(valid - (waves * (waveTiles - 1) + wave) * tileRows, 0), tileRows)
+  return pair + mod
 
 
 # ---------------------------------------------------------------------------
@@ -329,6 +381,23 @@ def _applyScaleWavePartitionLROffset(module, writer, kernel, ti_, waveId):
     # and in its second half when w*waveTiles is odd.  (The macrotile itself is
     # a whole number of groups because the wave count is even.)
     groupBytes = int(ti_.lrSubtileSize) * int(ti_.lrLocalSubtileGrid[1])
+    if ti_.scaleMode == "modtile":
+      # Wave w owns the whole groups from w*(n-1)/2 on and the mod tile in
+      # group W*(n-1)/2 + (w>>1), its second half when w is odd.
+      numWaves = int(kernel["MIWaveGroup"][index])
+      vMod = ti_.sharedVgprLROffset[1]
+      vParity = ti_._scalePermSelVgpr
+      ti_._scaleParityVgpr = vParity
+      module.add(VAndB32(dst=vgpr(vParity), src0=1, src1=vgpr(tmp), comment="scale%s: mod tile is the 2nd half of its swizzle group?"%tc))
+      module.add(VLShiftRightB32(dst=vgpr(vMod), shiftHex=hex(1), src=vgpr(tmp), comment="scale%s: wave / 2"%tc))
+      module.add(VAddU32(dst=vgpr(vMod), src0=vgpr(vMod), src1=numWaves * (waveTiles - 1) // 2, comment="scale%s: swizzle group of the mod tile"%tc))
+      module.add(SMovB32(dst=sgpr(tmpSgpr), src=groupBytes, comment="scale%s: LDS bytes per swizzle group"%tc))
+      module.add(VMulLOU32(dst=vgpr(vMod), src0=sgpr(tmpSgpr), src1=vgpr(vMod), comment="scale%s: mod tile partition offset"%tc))
+      module.add(SMovB32(dst=sgpr(tmpSgpr), src=(waveTiles - 1) // 2 * groupBytes, comment="scale%s: LDS bytes of a wave's pair part"%tc))
+      module.add(VMulLOU32(dst=vgpr(ti_.sharedVgprLROffset[0]), src0=sgpr(tmpSgpr), src1=vgpr(tmp), comment="scale%s: partition offset"%tc))
+      writer.vgprPool.checkIn(tmp)
+      writer.sgprPool.checkIn(tmpSgpr)
+      return
     if ti_.scaleMode == "pertile":
       ti_._scaleParityVgpr = writer.vgprPool.checkOut(1, tag="_applyScaleWavePartitionLROffset_parity")
     else:
@@ -397,12 +466,19 @@ def _lraTileAssignmentScaleSwizzled_legacy(writer, kernel):
   module.add(VLShiftLeftB32(dst=vgpr(laneOffset), shiftHex=hex(2), src=vgpr(laneOffset), comment="scale: laneId * 4"))
   module.add(VAddU32(dst=vgpr(tiA_.sharedVgprLROffset[0]), src0=vgpr(laneOffset), src1=vgpr(tiA_.sharedVgprLROffset[0]), comment="scaleA: lrOffset = laneId * 4"))
   module.add(VAddU32(dst=vgpr(tiB_.sharedVgprLROffset[0]), src0=vgpr(laneOffset), src1=vgpr(tiB_.sharedVgprLROffset[0]), comment="scaleB: lrOffset = laneId * 4"))
-  writer.vgprPool.checkIn(laneOffset)
   tmpSgpr = writer.sgprPool.checkOut(1, tag="_lraTileAssignmentScaleSwizzled_legacy_tmpSgpr")
   module.add(SMovB32(dst=sgpr(tmpSgpr), src=hex(writer.ldsStartOffsetMXSA), comment="scale: LDS offset for A scale"))
   module.add(VAddU32(dst=vgpr(tiA_.sharedVgprLROffset[0]), src0=vgpr(tiA_.sharedVgprLROffset[0]), src1=sgpr(tmpSgpr), comment="scaleA: +=LDS offset"))
   module.add(SMovB32(dst=sgpr(tmpSgpr), src=hex(writer.ldsStartOffsetMXSB), comment="scale: LDS offset for B scale"))
   module.add(VAddU32(dst=vgpr(tiB_.sharedVgprLROffset[0]), src0=vgpr(tiB_.sharedVgprLROffset[0]), src1=sgpr(tmpSgpr), comment="scaleB: +=LDS offset"))
+  for ti_, start in ((tiA_, writer.ldsStartOffsetMXSA), (tiB_, writer.ldsStartOffsetMXSB)):
+    if ti_.perTileScale and ti_.scaleMode == "modtile":
+      # the mod tile's address: lane dword and region start as for the pair part
+      vMod = ti_.sharedVgprLROffset[1]
+      module.add(VAddU32(dst=vgpr(vMod), src0=vgpr(laneOffset), src1=vgpr(vMod), comment="scale%s mod tile: lrOffset = laneId * 4" % ti_.tc))
+      module.add(SMovB32(dst=sgpr(tmpSgpr), src=hex(start), comment="scale%s: LDS offset" % ti_.tc))
+      module.add(VAddU32(dst=vgpr(vMod), src0=vgpr(vMod), src1=sgpr(tmpSgpr), comment="scale%s mod tile: +=LDS offset" % ti_.tc))
+  writer.vgprPool.checkIn(laneOffset)
   # Per-tile scale read (odd per-wave tile count, see TileInfo.perTileScale).
   # p = 1 when this wave's first tile is the second half of a 32-row swizzle
   # group: a runtime wave parity when the dim has several waves, else the
@@ -483,6 +559,9 @@ def finalizeOddScaleMode(writer, kernel, ti_, supported: bool):
   if vPar is None and not (supported and ti_.scaleMode == "bodies"):
     module.add(VMovB32(dst=vgpr(vSel), src=sgpr(sPar), comment="scale%s: p (workgroup starts mid-group)" % tc_))
   groupBytes = int(ti_.lrSubtileSize) * int(ti_.lrLocalSubtileGrid[1])
+  if not supported and ti_.scaleMode == "modtile":
+    raise RuntimeError("scale%s: the schedule cannot serve the modtile scheme and its global-read "
+                       "setup is already emitted" % tc_)
   if not supported:
     assert ti_.scaleMode in GROUP_READ_SCALE_MODES and ti_._scaleModeSpareVgpr is not None, \
         "scale%s: no fallback registers for mode %s" % (tc_, ti_.scaleMode)
@@ -509,9 +588,9 @@ def finalizeOddScaleMode(writer, kernel, ti_, supported: bool):
       module.add(VMulLOU32(dst=vgpr(vO), src0=vgpr(vSwapE), src1=vgpr(vO), comment="scale%s: p * (group - 2)" % tc_))
       module.add(VAddU32(dst=vgpr(vO), src0=vgpr(vO), src1=vgpr(vE), comment="scale%s odd tiles: even-tile address + p * (group - 2)" % tc_))
       module.add(VAddU32(dst=vgpr(vO), src0=vgpr(vO), src1=1, comment="scale%s odd tiles: byte 1 of the same group (p=0), byte 0 of the next (p=1)" % tc_))
-  elif ti_.scaleMode == "perm":
+  elif ti_.scaleMode in ("perm", "modtile"):
     # Reads stay at the aligned group base for both parities; only the byte
-    # selector of the fix-up depends on p.
+    # selector of the fix-up depends on p ("modtile": of the mod tile's one).
     module.add(VMovB32(dst=vgpr(vSwapE), src=hex(SCALE_PERM_SEL_DELTA), comment="scale%s: selector delta for a start mid-group" % tc_))
     module.add(VMulLOU32(dst=vgpr(vSel), src0=vgpr(vSwapE), src1=vgpr(vSel), comment="scale%s: p * delta" % tc_))
     module.add(VMovB32(dst=vgpr(vSwapE), src=hex(SCALE_PERM_SEL_IDENTITY), comment="scale%s: identity byte selector" % tc_))

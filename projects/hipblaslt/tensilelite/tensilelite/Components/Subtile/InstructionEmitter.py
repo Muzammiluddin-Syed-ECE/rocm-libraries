@@ -113,7 +113,10 @@ class InstructionEmitter:
         # Derived state
         self.hasScale = scaleTileInfoA is not None and scaleTileInfoB is not None
         # Scale tensors on the "perm" scheme (odd per-wave tile count).
-        self._scalePermTensors = tuple(getattr(config, 'scalePermTensors', ()))
+        # ("modtile" tensors follow the same operand rule: the pair part is
+        # even by construction and the mod tile is fixed up to byte 0.)
+        self._scaleModTensors = tuple(getattr(config, 'scaleModTensors', ()))
+        self._scalePermTensors = tuple(getattr(config, 'scalePermTensors', ())) + self._scaleModTensors
         # Scale tensors on the "bodies" scheme, the start parity of the loop
         # copy being populated ({tensor: 0|1}) and that copy's label suffix.
         self._scaleBodiesTensors = tuple(getattr(config, 'scaleBodiesTensors', ()))
@@ -310,6 +313,11 @@ class InstructionEmitter:
                     groupKey = tileId
                     srcReg = ti.sharedVgprLROffset[0]
                     what = f"group{scaleGroupIdx}"
+                    if tensor in self._scaleModTensors and tileId == int(ti.localMMATileGrid[0]) - 1:
+                        # the wave's mod tile: its own address register
+                        scaleGroupIdx = 0
+                        srcReg = ti.sharedVgprLROffset[1]
+                        what = "modtile"
                 elif ti.perTileScale:
                     # One dword per tile.  Even-numbered tiles read through
                     # address register 0, odd-numbered through register 1; the
@@ -358,7 +366,9 @@ class InstructionEmitter:
                 nxt = regs[i + 1] if i + 1 < len(regs) else r
                 module.add(VPermB32(
                     dst=vgpr(r), src0=vgpr(nxt), src1=vgpr(r), src2=vgpr(ti._scalePermSelVgpr),
-                    comment=f"scale{ti.tc}[group{i}]: start-parity byte fix-up"))
+                    comment=(f"scale{ti.tc}[modtile]: byte fix-up for the 2nd half of the shared group"
+                             if tensor in self._scaleModTensors
+                             else f"scale{ti.tc}[group{i}]: start-parity byte fix-up")))
         return list(module.flatitems())
 
     def emit_gr(self, placement, unroll_iter=0):

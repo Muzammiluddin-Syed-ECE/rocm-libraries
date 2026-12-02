@@ -47,6 +47,8 @@ from ..Common import DataDirection, SemanticVersion, isSubtileMultiDU, \
     isMxf4SubtilePath
 from ..Common.DataType import DataType
 from ..Common.Utilities import storeCachelineAlignEnabled  # also imported from here by other modules
+from .Subtile.SubtileScaleEmit import modTileDim
+from rocisa.instruction import VSubU32
 from ..Component import GlobalWriteComponents
 from ..Component import Component
 from ..SolutionStructs import Solution
@@ -878,7 +880,12 @@ class GlobalWriteBatchWriter:
         targetModule = loadInputCode if self.kernel["GroupLoadStore"] else module
         self._emitLdsBarrierIfNeeded(targetModule, isSingleKernel)
         if not preamble:
+          modDelta = self._modTileVectorDelta(targetModule, addrCalc, ldsAddrVgpr, dim)
           targetModule.add(self.parentWriter.addLdsLoad(self.kernel["ProblemType"]["ComputeDataType"], dataVec, ldsAddrVgpr, vecOffset, gwvw, comment=comment))
+          if modDelta is not None:
+            targetModule.add(VSubU32(dst=vgpr(ldsAddrVgpr), src0=vgpr(ldsAddrVgpr), src1=sgpr(modDelta),
+                                     comment="back to the pair part's vector address"))
+            self._epilogScratchFree(modDelta)
           loadedDataVec[dataVec] = ceil(self.kernel["ProblemType"]["ComputeDataType"].numBytes() * gwvw / 16)
           loadsIssued = ceil(self.kernel["ProblemType"]["ComputeDataType"].numBytes() * gwvw / 16)
           if (self.ss.cfg.gwvw != gwvw) and (not skipLoad):
@@ -5153,6 +5160,38 @@ class GlobalWriteBatchWriter:
       incs = self.parentWriter.states.subtileDeferredSrdDIncs = []
     return incs
 
+  def _modTileVectorDelta(self, module, addrCalc, addrVgpr, dim):
+    """Point an epilogue vector read (bias, ScaleAlphaVec) at a wave's mod tile.
+
+    The vectors sit in LDS indexed by the row within the macrotile and are read
+    through coord0-based addresses plus the slot's static offset.  Under the
+    "modtile" ownership the last slot of wave w is tile W*(n-1)+w, which is
+    (W-1)*(n-1) - w*(n-2) tiles past pair-part base + slot offset.  Adds that
+    (per-wave) distance to the address register and returns the sgpr holding
+    it for the caller to subtract again after the read; None when the element
+    is not a mod tile.
+    """
+    modM = modTileDim(self.kernel, 0)
+    if modM is None or not self.kernel.get("UseSubtileImpl"):
+      return None
+    assert dim == 0, "modtile: vector reads along the N dimension are not supported"
+    numWaves, waveTiles = modM
+    matM = self.kernel["MatrixInstM"]
+    if addrCalc.coordOffset0 // matM != waveTiles - 1:
+      return None
+    bytesPerTile = matM * self.parentWriter.states.bpeCinternal
+    wsLog2 = int(log2(self.kernel["WavefrontSize"]))
+    tmpS = self._epilogScratchSgpr(1)
+    module.add(VReadfirstlaneB32(dst=sgpr(tmpS), src=vgpr("Serial"), comment="mod tile: this wave's first Serial"))
+    module.add(SLShiftRightB32(dst=sgpr(tmpS), src=sgpr(tmpS), shiftHex=wsLog2, comment="waveId"))
+    module.add(SAndB32(dst=sgpr(tmpS), src0=sgpr(tmpS), src1=numWaves - 1, comment="waveId0"))
+    module.add(SMulI32(dst=sgpr(tmpS), src0=sgpr(tmpS), src1=(waveTiles - 2) * bytesPerTile, comment="w * (n-2) tiles"))
+    module.add(SSubU32(dst=sgpr(tmpS), src0=(numWaves - 1) * (waveTiles - 1) * bytesPerTile, src1=sgpr(tmpS),
+                       comment="mod tile: (W-1)*(n-1) - w*(n-2) tiles past the slot offset"))
+    module.add(VAddU32(dst=vgpr(addrVgpr), src0=vgpr(addrVgpr), src1=sgpr(tmpS),
+                       comment="vector address of the wave's mod tile"))
+    return tmpS
+
   def _emitOrDeferSrdDInc(self, targetModule):
     """Emit the pending SrdD row advance -- unless a staggered store is still deferred.
     That store addresses its row through the SrdD cursor, so the advance has to wait
@@ -5420,6 +5459,21 @@ class GlobalWriteBatchWriter:
     if miwg0 > 1:
       wsLog2 = int(log2(ws))
       waveM_stride_bpe = self.kernel["MIWaveTile"][0] * matM * bpe
+      modM = modTileDim(self.kernel, 0)
+      if modM is not None:
+        # "modtile" ownership.  Pair part: wave w starts at tile w*(n-1).  Mod
+        # tile (the last slot): tile W*(n-1)+w, i.e. w + (W-1)*(n-1) tiles past
+        # what the slot's own offset (n-1 tiles) already adds.
+        numWavesM, waveTilesM = modM
+        if blockIdxM == waveTilesM - 1:
+          assert tt0 == blockIdxM
+          waveM_stride_bpe = matM * bpe
+          module.add(SMovB32(dst=sgpr(tmpS), src=(numWavesM - 1) * (waveTilesM - 1) * matM * bpe,
+                             comment="mod tile: (W-1)*(n-1) tiles"))
+          module.add(VAddU32(dst=vgpr(vPack+2), src0=vgpr(vPack+2), src1=sgpr(tmpS),
+                             comment="vaddr += mod tiles base"))
+        else:
+          waveM_stride_bpe = (waveTilesM - 1) * matM * bpe
       module.add(VLShiftRightB32(dst=vgpr(vPack+3), shiftHex=wsLog2, src=vgpr("Serial"),
                                  comment=f"waveId = Serial >> {wsLog2}"))
       if miwg0 & (miwg0 - 1) == 0:  # power of 2 — use AND mask
@@ -5438,6 +5492,11 @@ class GlobalWriteBatchWriter:
     if miwg1 > 1:
       wsLog2 = int(log2(ws))
       waveN_stride_bpe = self.kernel["MIWaveTile"][1] * matN * bpe
+      if modTileDim(self.kernel, 1) is not None:
+        # "modtile" ownership: the pair part of wave w starts at tile w*(n-1); the
+        # SrdD cursor carries the step onto the mod tile.
+        assert not self._subtileAbsRowAddr
+        waveN_stride_bpe = (self.kernel["MIWaveTile"][1] - 1) * matN * bpe
       module.add(VLShiftRightB32(dst=vgpr(vPack+3), shiftHex=wsLog2, src=vgpr("Serial"),
                                  comment=f"waveId = Serial >> {wsLog2}"))
       if miwg0 & (miwg0 - 1) == 0:  # miwg0 is power of 2

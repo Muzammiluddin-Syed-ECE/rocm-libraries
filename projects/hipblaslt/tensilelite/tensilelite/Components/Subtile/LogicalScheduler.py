@@ -332,6 +332,11 @@ class SchedulerConfig:
     # start-parity combination (LogicalScheduler.scaleBodies) and the copy for
     # parity p reads tile t from register (t+p)//2, byte (t+p)%2.
     scaleBodiesTensors: tuple = ()
+    # Scale tensors on the "modtile" scheme: the waves' pair parts start on a
+    # group boundary (plain even reads and operands); only the last tile, the
+    # wave's mod tile, has a start parity.  Its group dword is read through
+    # the second address register and gets a one-register ScaleFixOp.
+    scaleModTensors: tuple = ()
 
     # Resolve a partition spec into per-partition sizes along one dimension.
     # spec is either:
@@ -568,7 +573,7 @@ class SchedulerConfig:
     @property
     def scaleGroupReadTensors(self) -> tuple:
         """Scale tensors read as one aligned dword per tile pair ("perm" and "bodies")."""
-        return tuple(self.scalePermTensors) + tuple(self.scaleBodiesTensors)
+        return tuple(self.scalePermTensors) + tuple(self.scaleBodiesTensors) + tuple(self.scaleModTensors)
 
     @property
     def partitionSizesM(self) -> List[int]:
@@ -3928,8 +3933,13 @@ class LogicalScheduler:
                 if any(consumerMap.get(t, regs[t]) != regs[t] for t in range(0, numTiles[tensor], 2)):
                     self.scalePermUnsupported.add(tensor)
                 idsPerUnroll.append(ids)
-            if tensor in self.scalePermUnsupported or tensor not in cfg.scalePermTensors:
+            if tensor in cfg.scaleModTensors:
+                # only the mod tile (the last one) has a parity to resolve
+                idsPerUnroll = [ids[-1:] for ids in idsPerUnroll]
+            elif tensor in self.scalePermUnsupported or tensor not in cfg.scalePermTensors:
                 continue      # "bodies" needs the whole-dimension read event but no fix-up
+            if tensor in self.scalePermUnsupported:
+                continue
             dst = fixes.setdefault(first, {})
             if tensor in dst:
                 # Two events of one tensor landing on the same MFMA would have
@@ -4501,9 +4511,11 @@ class LogicalScheduler:
             # (which also shifts the dword to the tail's K phase) and the MFMAs.
             fixIds = {}
             for tensor, gran in self._lr_tensors():
-                if tensor in cfg.scalePermTensors and k % gran.k == 0:
+                if tensor in cfg.scalePermTensors + cfg.scaleModTensors and k % gran.k == 0:
                     m = merged_tile_map[tensor][0]
                     fixIds[tensor] = [[m[t] for t in sorted(m) if t % 2 == 0]]
+                    if tensor in cfg.scaleModTensors:
+                        fixIds[tensor] = [fixIds[tensor][0][-1:]]
             if fixIds:
                 ops.append(ScaleFixOp(regIds=fixIds))
             ops.append(MaskKOp(subIterK=k,

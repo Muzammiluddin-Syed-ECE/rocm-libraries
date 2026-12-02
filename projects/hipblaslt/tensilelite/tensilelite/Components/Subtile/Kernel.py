@@ -129,6 +129,7 @@ from .SubtileScaleEmit import (
     globalReadScalePtrUpdates, globalReadScaleSwizzledDTLInitCommonSgpr,
     emitSubtileScaleDsRead,
     requestedOddScaleMode, finalizeOddScaleMode, GROUP_READ_SCALE_MODES,
+    modTileDim, modTileOwnedTiles, modTileValidRows,
 )
 
 class ABGRTile:
@@ -836,7 +837,7 @@ class TileInfo:
         # is known, which needs a second address register and swap: the selector
         # then becomes that address and the spare its swap, so the register
         # count matches "pertile" until the mode is final.
-        numLR = 1
+        numLR = 2 if self.scaleMode == "modtile" else 1   # modtile: pair part, mod tile
         self._scalePermSelVgpr = writer.vgprPool.checkOut(1, tag="allocOffsetRegisters_scalePermSel")
         self._scaleModeSpareVgpr = None
         if not kernel.get("_DualPeriodMXFP8"):
@@ -1625,6 +1626,7 @@ def mainLoop(writer, kernel):
           tailPartitionSizeN=tailPartitionSizeN,
           tailPartitionSizeM=tailPartitionSizeM,
           scalePermTensors=tuple(t for t in scalePermTensors if scaleModeOf[t] == "perm"),
+          scaleModTensors=tuple(t for t in scalePermTensors if scaleModeOf[t] == "modtile"),
           scaleBodiesTensors=tuple(t for t in scalePermTensors if scaleModeOf[t] == "bodies"),
       )
 
