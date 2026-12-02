@@ -23,7 +23,7 @@ from rocisa.code import Module
 from rocisa.instruction import (
     SWaitCnt, SBarrier, DSLoadB32, SBitcmp1B32, SCmpEQU32, SCmpLeU32,
     SCBranchSCC0, SCBranchSCC1, SMovB32, VAddU32, VAndB32, VCmpGEI32, VCmpGTI32, VCmpLeI32,
-    VCmpLtI32, VCndMaskB32, VLShiftLeftB32, VLShiftRightB32, VMovB32, VSubI32,
+    VCmpLtI32, VCndMaskB32, VLShiftLeftB32, VLShiftRightB32, VMovB32, VPermB32, VSubI32,
 )
 from rocisa.instruction import SWaitTensorcnt
 from rocisa.container import vgpr, sgpr, DSModifiers, ContinuousRegister
@@ -112,6 +112,8 @@ class InstructionEmitter:
 
         # Derived state
         self.hasScale = scaleTileInfoA is not None and scaleTileInfoB is not None
+        # Scale tensors on the "perm" scheme (odd per-wave tile count).
+        self._scalePermTensors = tuple(getattr(config, 'scalePermTensors', ()))
         self.tileInfoMap = {'A': tileInfoA, 'B': tileInfoB}
         if self.hasScale:
             self.tileInfoMap['SA'] = scaleTileInfoA
@@ -140,6 +142,7 @@ class InstructionEmitter:
             'skip':         lambda em, ui: self.emit_skip(em.source),
             'mask_k':       lambda em, ui: self.emit_mask_k(em.source),
             'inline':       lambda em, ui: self.emit_inline(em.source),
+            'scale_fix':    lambda em, ui: self.emit_scale_fix(em.source, ui),
             'gl2_prefetch':     lambda em, ui: self.emit_gl2_prefetch(),
             'gl2_prefetch_inc': lambda em, ui: self.emit_gl2_prefetch_inc(),
         }
@@ -199,6 +202,14 @@ class InstructionEmitter:
                 # Per-tile scale read already rotated the tile's byte to byte 0.
                 mSelA = 0 if self.tileInfoMap['SA'].perTileScale else (a % mShapeA)
                 mSelB = 0 if self.tileInfoMap['SB'].perTileScale else (b % mShapeB)
+                # "perm": the pair's dword sits in the even tile's register and
+                # is in the even-tile byte order after the fix-up.
+                if 'SA' in self._scalePermTensors:
+                    scaleAVgpr = next(iter(self.vgprTilesSA[tile_maps['SA'][a - (a % 2)]]))
+                    mSelA = a % SCALE_SUBTILES_PER_GROUP
+                if 'SB' in self._scalePermTensors:
+                    scaleBVgpr = next(iter(self.vgprTilesSB[tile_maps['SB'][b - (b % 2)]]))
+                    mSelB = b % SCALE_SUBTILES_PER_GROUP
                 sAsel = mSelA + mShapeA * (scalePhase % kShapeA)
                 sBsel = mSelB + mShapeB * (scalePhase % kShapeB)
             else:
@@ -272,7 +283,17 @@ class InstructionEmitter:
             for tileId in range(placement.tiles.tileId_start, placement.tiles.tileId_end, lrGran.mn):
                 kGroupIdx = k_start // ti.lrSubtileShape[1]
                 numKGroups = ti.lrLocalSubtileGrid[1]
-                if ti.perTileScale:
+                if tensor in self._scalePermTensors:
+                    # One aligned dword per tile pair, into the even tile's
+                    # register; the ScaleFixOp that follows the read orders
+                    # the bytes for a wave that starts mid-group.
+                    if tileId % SCALE_SUBTILES_PER_GROUP:
+                        continue
+                    scaleGroupIdx = tileId // SCALE_SUBTILES_PER_GROUP
+                    groupKey = tileId
+                    srcReg = ti.sharedVgprLROffset[0]
+                    what = f"group{scaleGroupIdx}"
+                elif ti.perTileScale:
                     # One dword per tile.  Even-numbered tiles read through
                     # address register 0, odd-numbered through register 1; the
                     # setup code (lraTileAssignmentScaleSwizzled) has pointed
@@ -294,6 +315,33 @@ class InstructionEmitter:
                     src=vgpr(srcReg),
                     ds=DSModifiers(offset=dsOffset),
                     comment=f"scale{tc}[{what},K={placement.tiles.subIterK_start}]: load 4B from LDS"))
+        return list(module.flatitems())
+
+    def emit_scale_fix(self, source, unroll_iter=0):
+        """Emit the "perm" byte fix-up for freshly read scale dwords.
+
+        Per pair register, in tile order: R[i] = perm(src0=R[i+1], src1=R[i],
+        sel).  R[i+1] is still as read when R[i] takes its first tile from it,
+        so the order is ascending.  The selector is the identity for a wave
+        that starts on a group boundary.
+        """
+        # Dual-period: the reads this op follows are issued at unroll_iter 0
+        # only (see emit_lr); the other bodies reuse the fixed dwords.
+        if getattr(self.config, 'dualPeriodScale', False) and unroll_iter > 0:
+            return []
+        module = Module()
+        for tensor in ('SA', 'SB'):
+            perUnroll = source.regIds.get(tensor)
+            if not perUnroll:
+                continue
+            ti = self.tileInfoMap[tensor]
+            tiles = self.vgprTilesSA if tensor == 'SA' else self.vgprTilesSB
+            regs = [next(iter(tiles[i])) for i in perUnroll[unroll_iter % len(perUnroll)]]
+            for i, r in enumerate(regs):
+                nxt = regs[i + 1] if i + 1 < len(regs) else r
+                module.add(VPermB32(
+                    dst=vgpr(r), src0=vgpr(nxt), src1=vgpr(r), src2=vgpr(ti._scalePermSelVgpr),
+                    comment=f"scale{ti.tc}[group{i}]: start-parity byte fix-up"))
         return list(module.flatitems())
 
     def emit_gr(self, placement, unroll_iter=0):

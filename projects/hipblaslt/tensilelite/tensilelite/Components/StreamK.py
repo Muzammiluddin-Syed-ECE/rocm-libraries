@@ -67,6 +67,21 @@ from copy import deepcopy
 SCALE_SWIZZLE_K = 256
 
 
+def _partialsStagingUnbiased(writer, kernel):
+    """Does writePartials name its staging registers by absolute vgpr index?
+
+    The biased form (see the comments in writePartials / partialsWriteProcedure)
+    shifts the staging window by the post-loop ValuC base, which can land on a D
+    accumulator that spilled into the vgpr pool.  The unbiased form is scoped to
+    the MXF4 subtile path because the other UseSubtileImpl kernels ship against
+    the biased one.  A kernel generated with a non-default odd-tile scale mode
+    is not a shipped kernel and lays its loop registers out differently (the
+    registers freed below a spilled accumulator are exactly what the shifted
+    window then hits), so it takes the unbiased form as well.
+    """
+    return isMxf4SubtilePath(kernel) or bool(getattr(writer, "_oddScaleModeRequested", False))
+
+
 def skKGranularity(kernel):
     """Iterations per scale epoch: the quantum Stream-K must not split inside.
 
@@ -1820,7 +1835,7 @@ class StreamK(TileProcessingStrategy):
             # Scoped with the unbiased sumIdx below: pinning and biasing are one
             # fix, and applying only half of it to the kernels that ship against
             # develop's biased form would be a combination nothing has run.
-            if isMxf4SubtilePath(kernel):
+            if _partialsStagingUnbiased(writer, kernel):
                 partialsModule.add(RegSet("v", "vgprValuC", 0))
                 writer.states.deferredPartialsValuCPinned = True
             for edge in edges:
@@ -2421,7 +2436,7 @@ class StreamK(TileProcessingStrategy):
                         # keeps the assembler macro's base.
                         startVgprValuOffset = 0 if kernel.get("UseSubtileImpl") else writer.states.c.startVgprValu
                         holder = ss.elementSumIdx[elementIdx]*regsPerScalar + regsPerScalar*vi + rIdx - startVgprValuOffset
-                        if isMxf4SubtilePath(kernel):
+                        if _partialsStagingUnbiased(writer, kernel):
                             writer.assertNotSpilledDTile(holder, 1, "writePartials accvgpr read")
                         module.add(replaceHolder(codeAccVgprRead.popFirstItem(), holder))
                         # if kernel["StoreCInUnroll"] and not edge:
@@ -2499,11 +2514,11 @@ class StreamK(TileProcessingStrategy):
             # accumulators. Correcting that is scoped to the MXF4 subtile path
             # because every other UseSubtileImpl kernel ships against the biased
             # form and would have its partials store moved by the fix.
-            if kernel.get("UseSubtileImpl") and not isMxf4SubtilePath(kernel):
+            if kernel.get("UseSubtileImpl") and not _partialsStagingUnbiased(writer, kernel):
                 sumIdx = ss.elementSumIdx[elementIdx] + writer.states.c.startVgprValu
             else:
                 sumIdx = ss.elementSumIdx[elementIdx]
-            if isMxf4SubtilePath(kernel):
+            if _partialsStagingUnbiased(writer, kernel):
                 writer.assertNotSpilledDTile(sumIdx, gwvw * (writer.states.bpeCinternal // writer.states.bpr),
                                              "writePartials WS store")
             storeWidth = gwvw  # pitch must match store/load width gwvw, not StoreVectorWidth (differ on source kernels)

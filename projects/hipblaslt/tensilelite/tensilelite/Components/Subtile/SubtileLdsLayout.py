@@ -90,6 +90,7 @@ def initSubtileInfo(writer, kernel: dict, tc: str):
 
 def initSubtileInfos(writer, kernel: dict):
   """Build TileInfos for every operand this kernel uses."""
+  writer._oddScaleModeRequested = False   # set by a scale TileInfo with a non-default odd-tile mode
   for tc in ('A', 'B', 'D'):
     initSubtileInfo(writer, kernel, tc)
   for tc in _AB_OPERANDS:

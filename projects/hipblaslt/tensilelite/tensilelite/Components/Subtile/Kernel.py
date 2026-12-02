@@ -128,6 +128,7 @@ from .SubtileScaleEmit import (
     globalReadDoScaleSubtile, localReadDoScaleSubtile,
     globalReadScalePtrUpdates, globalReadScaleSwizzledDTLInitCommonSgpr,
     emitSubtileScaleDsRead,
+    requestedOddScaleMode, finalizeOddScaleMode,
 )
 
 class ABGRTile:
@@ -625,6 +626,16 @@ class TileInfo:
       # points at the right group and byte for the runtime parity.  Even counts
       # keep the pair-per-register path unchanged.
       self.perTileScale        = (kernel["MIWaveTile"][0 if isA else 1] % 2 == 1)
+      # How an odd dimension resolves the start parity (see SubtileScaleEmit.
+      # requestedOddScaleMode).  "pertile" is the per-tile read described above.
+      # The requested mode is provisional until the loop schedule is known
+      # (finalizeOddScaleMode); a mode a configuration cannot support falls
+      # back to "pertile".
+      self.scaleMode           = requestedOddScaleMode(kernel, 0 if isA else 1) if self.perTileScale else "pertile"
+      self.scaleModeFinal      = (self.scaleMode == "pertile")
+      if not self.scaleModeFinal:
+        # Not a shipped register layout: see StreamK._partialsStagingUnbiased.
+        writer._oddScaleModeRequested = True
       self.loadRatioGR         = 0
       self.numGRPerSubtile     = 1
       self.numGRTotal          = 1  # one buffer_load covers the full scale tile grid
@@ -818,6 +829,18 @@ class TileInfo:
       # Per-tile scale read with more than one tile per wave needs a second
       # address register for the odd-numbered tiles (see perTileScale).
       numLR = 2 if (self.perTileScale and int(self.localMMATileGrid[0]) > 1) else 1
+      if self.scaleMode == "perm":
+        # Aligned pair reads through one address register (+ its LDS swap) and a
+        # persistent byte selector for the v_perm fix-up.  Off the dual-period
+        # path the mode can still fall back to "pertile" once the partitioning
+        # is known, which needs a second address register and swap: the selector
+        # then becomes that address and the spare its swap, so the register
+        # count matches "pertile" until the mode is final.
+        numLR = 1
+        self._scalePermSelVgpr = writer.vgprPool.checkOut(1, tag="allocOffsetRegisters_scalePermSel")
+        self._scaleModeSpareVgpr = None
+        if not kernel.get("_DualPeriodMXFP8"):
+          self._scaleModeSpareVgpr = writer.vgprPool.checkOut(1, tag="allocOffsetRegisters_scaleModeSpare")
       self._sharedVgprLROffset = [writer.vgprPool.checkOut(1, tag="allocOffsetRegisters_sharedVgprLROffset") for _ in range(numLR)]
       self._sharedVgprLROffsetSwap = [writer.vgprPool.checkOut(1, tag="allocOffsetRegisters_sharedVgprLROffsetSwap") for _ in range(numLR)]
 
@@ -866,6 +889,11 @@ class TileInfo:
         writer.vgprPool.checkIn(v)
       if hasattr(self, attr):
         setattr(self, attr, [])
+    for attr in ('_scalePermSelVgpr', '_scaleModeSpareVgpr'):
+      v = getattr(self, attr, None)
+      if v is not None:
+        writer.vgprPool.checkIn(v)
+        setattr(self, attr, None)
 
   # --- Emit dispatchers ---
   # For ABTilePair: route through self.gr / self.lr (mutable runtime tiles).
@@ -1554,7 +1582,16 @@ def mainLoop(writer, kernel):
       tailPartitionSizeM = 0
   if wider and not tailOwnTiles:
       candidates = wider
+  # Odd-tile scale dimensions that asked for the "perm" scheme.  Whether a
+  # schedule can serve it (the dimension's scale reads must come as one event
+  # covering the whole dimension) is only known once it is built, so a
+  # candidate is rebuilt without the tensors it reports as unsupported.
+  scalePermRequested = tuple(
+      t for t, ti in (('SA', scaleTiA), ('SB', scaleTiB))
+      if ti is not None and ti.perTileScale and not ti.scaleModeFinal and ti.scaleMode == "perm")
   for partSizeM, partSizeN in candidates:
+    scalePermTensors = scalePermRequested
+    while True:
       hasTDM = bool(kernel.get("enableTDMA")) and bool(kernel.get("enableTDMB"))
       grPlacement = (GRPlacementStrategy.BUNCHED if hasTDM
                      else GRPlacementStrategy.SPREAD)
@@ -1587,14 +1624,22 @@ def mainLoop(writer, kernel):
           tailOwnTiles=tailOwnTiles,
           tailPartitionSizeN=tailPartitionSizeN,
           tailPartitionSizeM=tailPartitionSizeM,
+          scalePermTensors=tuple(scalePermTensors),
       )
 
       scheduler = LogicalScheduler(cfg)
       scheduler.build()
-
-      numVgpr = scheduler.getNumVgpr(tiA, tiB, scaleTiA, scaleTiB)
-      if vgprUsed + numVgpr <= vgprBudget:
+      if not scheduler.scalePermUnsupported:
           break
+      scalePermTensors = tuple(t for t in scalePermTensors
+                               if t not in scheduler.scalePermUnsupported)
+
+    numVgpr = scheduler.getNumVgpr(tiA, tiB, scaleTiA, scaleTiB)
+    if vgprUsed + numVgpr <= vgprBudget:
+        break
+  for t, ti in (('SA', scaleTiA), ('SB', scaleTiB)):
+    if ti is not None:
+      finalizeOddScaleMode(writer, kernel, ti, supported=(t in scheduler.config.scalePermTensors))
   scheduler.allocVgprTiles(writer, tiA, tiB,
                            scaleTileInfoA=scaleTiA, scaleTileInfoB=scaleTiB)
   dtileInfo = writer.states.d.tileInfo

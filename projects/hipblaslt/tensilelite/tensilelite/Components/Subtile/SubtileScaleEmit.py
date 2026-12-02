@@ -16,6 +16,7 @@
 ################################################################################
 
 import math
+import os
 
 from rocisa.code import Module
 from rocisa.container import DSModifiers, MUBUFModifiers, vgpr, sgpr, mgpr
@@ -23,9 +24,63 @@ from rocisa.instruction import (
     BufferLoadB128,
     DSLoadB32,
     SAddCU32, SAddU32, SSubU32, SLShiftLeftB32, SMovB32, SMulI32, SNop, SXorB32,
-    VAddU32, VAndB32, VMulLOU32, VReadfirstlaneB32, VXorB32,
+    VAddU32, VAndB32, VMovB32, VMulLOU32, VReadfirstlaneB32, VXorB32,
     VLShiftLeftB32, VLShiftRightB32,
 )
+from ...Common import isMxf4SubtilePath
+
+
+# ---------------------------------------------------------------------------
+# Odd MIWaveTile: how the start parity of a scale swizzle group is resolved
+# ---------------------------------------------------------------------------
+#
+# With an odd per-wave MMA-tile count n a wave (or the workgroup) can start in
+# the second half of a 32-row scale swizzle group.  p is that runtime parity.
+#
+#   pertile  one ds_read_b32 per tile, byte-rotated by the address, MFMA byte
+#            select fixed at 0.  n reads, half of them unaligned.
+#   perm     the (n+1)/2 aligned group reads G[0..(n-1)/2] of the wave, then one
+#            in-place v_perm_b32 per register, after which tile t uses register
+#            t//2 and byte t%2 + 2*phase for both parities (the even rule):
+#              R[i] = perm(src0=R[i+1], src1=R[i], sel),  ascending i,
+#              sel  = SCALE_PERM_SEL_IDENTITY + p * SCALE_PERM_SEL_DELTA
+#            (selector byte 0..3 picks a byte of src1, 4..7 of src0; the last
+#            register uses itself as src0, its upper tile does not exist).
+#
+# The mode is generator-internal and selected by TENSILE_ODD_SCALE_MODE
+# ("pertile" when unset); one value for both dimensions, or "<A>,<B>".
+ODD_SCALE_MODES = ("pertile", "perm", "remap")
+ODD_SCALE_MODE_ENV = "TENSILE_ODD_SCALE_MODE"
+SCALE_PERM_SEL_IDENTITY = 0x03020100
+SCALE_PERM_SEL_DELTA = 0x03010301
+
+
+def scalePermSelector(parity: int) -> int:
+  """v_perm_b32 selector of the "perm" fix-up for start parity 0 or 1."""
+  return SCALE_PERM_SEL_IDENTITY + parity * SCALE_PERM_SEL_DELTA
+
+
+def requestedOddScaleMode(kernel, dim: int) -> str:
+  """Mode requested for an odd MIWaveTile dimension (0 = M/A, 1 = N/B).
+
+  Returns "pertile" for anything the requested mode does not cover up front;
+  schedule-dependent limits are applied later by finalizeOddScaleMode.
+  """
+  raw = os.environ.get(ODD_SCALE_MODE_ENV, "").strip().lower()
+  if not raw:
+    return "pertile"
+  parts = [x.strip() for x in raw.split(",")]
+  mode = parts[dim] if len(parts) > 1 else parts[0]
+  if mode not in ODD_SCALE_MODES:
+    raise ValueError("%s=%r: expected one of %s" % (ODD_SCALE_MODE_ENV, raw, ", ".join(ODD_SCALE_MODES)))
+  waveTiles = int(kernel["MIWaveTile"][dim])
+  if waveTiles % 2 == 0 or waveTiles < 3:
+    return "pertile"      # even tiles have no parity; the 16-wide tile keeps its one read
+  if isMxf4SubtilePath(kernel):
+    return "pertile"      # deferred address setup / staged store paths are not covered
+  if mode == "remap":
+    return "pertile"      # not implemented
+  return mode
 
 
 # ---------------------------------------------------------------------------
@@ -253,7 +308,13 @@ def _applyScaleWavePartitionLROffset(module, writer, kernel, ti_, waveId):
     # and in its second half when w*waveTiles is odd.  (The macrotile itself is
     # a whole number of groups because the wave count is even.)
     groupBytes = int(ti_.lrSubtileSize) * int(ti_.lrLocalSubtileGrid[1])
-    ti_._scaleParityVgpr = writer.vgprPool.checkOut(1, tag="_applyScaleWavePartitionLROffset_parity")
+    if ti_.scaleMode == "pertile":
+      ti_._scaleParityVgpr = writer.vgprPool.checkOut(1, tag="_applyScaleWavePartitionLROffset_parity")
+    else:
+      # The parity is consumed by finalizeOddScaleMode, after more registers
+      # have been allocated: park it in the selector register, which that code
+      # rewrites in place, instead of holding a scratch register until then.
+      ti_._scaleParityVgpr = ti_._scalePermSelVgpr
     module.add(SMovB32(dst=sgpr(tmpSgpr), src=waveTiles, comment="scale%s: MMA tiles per wave"%tc))
     module.add(VMulLOU32(dst=vgpr(tmp), src0=sgpr(tmpSgpr), src1=vgpr(tmp), comment="scale%s: wave's first tile in the macrotile"%tc))
     module.add(VAndB32(dst=vgpr(ti_._scaleParityVgpr), src0=1, src1=vgpr(tmp), comment="scale%s: wave starts in the 2nd half of a swizzle group?"%tc))
@@ -330,7 +391,7 @@ def _lraTileAssignmentScaleSwizzled_legacy(writer, kernel):
   #   odd-numbered tiles:  address + (p ? group : 1)    (next group byte 0, or byte 1)
   # Applied before the swap value below so the XOR toggle keeps the offsets.
   for ti_ in [tiA_, tiB_]:
-    if not ti_.perTileScale:
+    if not ti_.perTileScale or ti_.scaleMode != "pertile":
       continue
     tc_ = ti_.tc
     vE = ti_.sharedVgprLROffset[0]
@@ -358,13 +419,88 @@ def _lraTileAssignmentScaleSwizzled_legacy(writer, kernel):
       module.add(VAddU32(dst=vgpr(vE), src0=vgpr(vE), src1=sgpr(sPar), comment="scale%s even tiles: += p (byte-rotated LR)" % tc_))
   module.add(SMovB32(dst=sgpr(tmpSgpr), src=writer.ldsTotalSize, comment="scale: total LDS size for swap"))
   for ti_ in [tiA_, tiB_]:
+    if ti_.perTileScale and ti_.scaleMode != "pertile":
+      continue
     for i in range(len(ti_.sharedVgprLROffset)):
       vgprId     = ti_.sharedVgprLROffset[i]
       vgprSwapId = ti_.sharedVgprLROffsetSwap[i]
       module.add(VAddU32(dst=vgpr(vgprSwapId), src0=vgpr(vgprId), src1=sgpr(tmpSgpr), comment="scale%s: LR swap"%ti_.tc))
       module.add(VXorB32(dst=vgpr(vgprSwapId), src0=vgpr(vgprId), src1=vgpr(vgprSwapId), comment="scale%s: LR swap"%ti_.tc))
   writer.sgprPool.checkIn(tmpSgpr)
+  # A dimension whose mode is not "pertile" gets its parity-dependent setup
+  # (and its swap, which is derived from the final address) once the loop
+  # schedule has confirmed the mode: finalizeOddScaleMode fills this module.
+  for ti_ in [tiA_, tiB_]:
+    if ti_.perTileScale and ti_.scaleMode != "pertile":
+      assert getattr(writer, "_deferredPreloopLraModules", None) is None
+      ti_._scaleLateSetupModule = Module("scale%s: start-parity setup" % ti_.tc)
+      module.add(ti_._scaleLateSetupModule)
   return module
+
+
+def finalizeOddScaleMode(writer, kernel, ti_, supported: bool):
+  """Fix the mode of an odd scale dimension and emit its parity setup.
+
+  Called once the loop schedule is known.  supported=False falls back to
+  "pertile".  Fills the module lraTileAssignmentScaleSwizzled left in place.
+
+  The code lands at that earlier point of the kernel while the register pools
+  are in their later state, so it uses no scratch register: constants go
+  through the dimension's own swap register, which is written last.
+  """
+  if not ti_.perTileScale or ti_.scaleModeFinal:
+    return
+  module = ti_._scaleLateSetupModule
+  tc_ = ti_.tc
+  vE = ti_._sharedVgprLROffset[0]
+  vSwapE = ti_._sharedVgprLROffsetSwap[0]
+  vPar = getattr(ti_, "_scaleParityVgpr", None)
+  sPar = "ScaleByteOff%s" % tc_
+  assert (vPar is not None) != (sPar in writer.sgprs), "scale%s: exactly one start-parity source expected" % tc_
+  vSel = ti_._scalePermSelVgpr
+  assert vPar is None or vPar == vSel
+  if vPar is None:
+    module.add(VMovB32(dst=vgpr(vSel), src=sgpr(sPar), comment="scale%s: p (workgroup starts mid-group)" % tc_))
+  groupBytes = int(ti_.lrSubtileSize) * int(ti_.lrLocalSubtileGrid[1])
+  if not supported:
+    assert ti_.scaleMode == "perm" and ti_._scaleModeSpareVgpr is not None, \
+        "scale%s: no fallback registers for mode %s" % (tc_, ti_.scaleMode)
+    module.addComment0("scale%s: odd scale mode %s not supported for this schedule, per-tile reads" % (tc_, ti_.scaleMode))
+    ti_.scaleMode = "pertile"
+    # The selector register (holding p) becomes the odd tiles' address and the
+    # spare its swap.
+    vO = vSel
+    ti_._sharedVgprLROffset.append(vO)
+    ti_._sharedVgprLROffsetSwap.append(ti_._scaleModeSpareVgpr)
+    ti_._scalePermSelVgpr = None
+    ti_._scaleModeSpareVgpr = None
+    # even tiles: base + p (same group, byte p)
+    # odd tiles:  base + (p ? group : 1) = (base + p) + p * (group - 2) + 1
+    module.add(VAddU32(dst=vgpr(vE), src0=vgpr(vE), src1=vgpr(vO), comment="scale%s even tiles: += p (byte-rotated LR)" % tc_))
+    module.add(VMovB32(dst=vgpr(vSwapE), src=hex(groupBytes - 2), comment="scale%s: group bytes - 2" % tc_))
+    module.add(VMulLOU32(dst=vgpr(vO), src0=vgpr(vSwapE), src1=vgpr(vO), comment="scale%s: p * (group - 2)" % tc_))
+    module.add(VAddU32(dst=vgpr(vO), src0=vgpr(vO), src1=vgpr(vE), comment="scale%s odd tiles: even-tile address + p * (group - 2)" % tc_))
+    module.add(VAddU32(dst=vgpr(vO), src0=vgpr(vO), src1=1, comment="scale%s odd tiles: byte 1 of the same group (p=0), byte 0 of the next (p=1)" % tc_))
+  elif ti_.scaleMode == "perm":
+    # Reads stay at the aligned group base for both parities; only the byte
+    # selector of the fix-up depends on p.
+    module.add(VMovB32(dst=vgpr(vSwapE), src=hex(SCALE_PERM_SEL_DELTA), comment="scale%s: selector delta for a start mid-group" % tc_))
+    module.add(VMulLOU32(dst=vgpr(vSel), src0=vgpr(vSwapE), src1=vgpr(vSel), comment="scale%s: p * delta" % tc_))
+    module.add(VMovB32(dst=vgpr(vSwapE), src=hex(SCALE_PERM_SEL_IDENTITY), comment="scale%s: identity byte selector" % tc_))
+    module.add(VAddU32(dst=vgpr(vSel), src0=vgpr(vSel), src1=vgpr(vSwapE), comment="scale%s: v_perm selector" % tc_))
+    if ti_._scaleModeSpareVgpr is not None:
+      writer.vgprPool.checkIn(ti_._scaleModeSpareVgpr)
+      ti_._scaleModeSpareVgpr = None
+  else:
+    raise AssertionError("scale%s: unhandled odd scale mode %s" % (tc_, ti_.scaleMode))
+  ti_._scaleParityVgpr = None
+  for i in range(len(ti_.sharedVgprLROffset)):
+    vgprId     = ti_.sharedVgprLROffset[i]
+    vgprSwapId = ti_.sharedVgprLROffsetSwap[i]
+    module.add(VMovB32(dst=vgpr(vgprSwapId), src=hex(writer.ldsTotalSize), comment="scale%s: total LDS size for swap" % tc_))
+    module.add(VAddU32(dst=vgpr(vgprSwapId), src0=vgpr(vgprId), src1=vgpr(vgprSwapId), comment="scale%s: LR swap"%ti_.tc))
+    module.add(VXorB32(dst=vgpr(vgprSwapId), src0=vgpr(vgprId), src1=vgpr(vgprSwapId), comment="scale%s: LR swap"%ti_.tc))
+  ti_.scaleModeFinal = True
 
 ##################################################
 # Scale GR: Load scale bytes from global memory directly to LDS (DTL).
