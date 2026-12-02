@@ -542,3 +542,124 @@ def test_bodies_falls_back_when_the_odd_dimension_is_partitioned(_gp_gfx950, gfx
     assert "scale body" not in src and "_SP0" not in src
     assert "odd scale mode bodies not supported for this schedule" in src
     assert {w for w, _, _ in _scale_reads(src, "MXSA")} == {"tile"}
+
+
+# ---------------------------------------------------------------------------
+# "modtile": wave w owns tiles w*(n-1) .. w*(n-1)+n-2 and the mod tile
+# W*(n-1)+w.  Model of the ownership, of the guard count and of the mod tile's
+# byte selection, then the emitted structure.
+# ---------------------------------------------------------------------------
+_MOD_SHAPES = [(w, n) for w in (2, 4) for n in (3, 5, 7, 9, 11, 13, 15)]
+
+
+@pytest.mark.parametrize("waves,n", _MOD_SHAPES)
+def test_modtile_ownership_model(waves, n):
+    owned = [SSE.modTileOwnedTiles(waves, n, w) for w in range(waves)]
+    # every tile of the macrotile exactly once
+    assert sorted(t for o in owned for t in o) == list(range(waves * n))
+    for w, o in enumerate(owned):
+        pair, mod = o[:-1], o[-1]
+        assert pair == list(range(w * (n - 1), (w + 1) * (n - 1)))
+        assert pair[0] % 2 == 0 and len(pair) % 2 == 0, "whole swizzle groups from a group boundary"
+        assert mod == waves * (n - 1) + w
+        # the scale read setup: pair base group, mod group and its half
+        assert pair[0] // 2 == w * (n - 1) // 2
+        assert mod // 2 == waves * (n - 1) // 2 + (w >> 1) and mod % 2 == w & 1
+        # the global read: strip i of LDS partition w starts at (n-1)*w tiles, the last
+        # strip register holds W*(n-1) - w*(n-2) tiles
+        assert [(n - 1) * w + i for i in range(n - 1)] == pair
+        assert (n - 1) * w + waves * (n - 1) - w * (n - 2) == mod
+        # the store: the mod slot's static offset is n-1 tiles; the per-wave distance
+        assert w * (n - 1) + (n - 1) + (waves - 1) * (n - 1) - w * (n - 2) == mod
+
+
+@pytest.mark.parametrize("waves,n", _MOD_SHAPES)
+def test_modtile_guard_count_matches_slot_validity(waves, n):
+    """One valid-row count per wave, in slot order, reproduces the validity of every row of every slot."""
+    for valid in range(0, 16 * waves * n + 40):
+        for w in range(waves):
+            slots = SSE.modTileOwnedTiles(waves, n, w)
+            rowsValid = [16 * t + r < valid for t in slots for r in range(16)]
+            count = SSE.modTileValidRows(waves, n, w, valid)
+            assert count == sum(rowsValid)
+            # monotonic: the valid rows are exactly the first `count` rows in slot order,
+            # so "blocks = ceil(count/16)" and "partial rows = count % 16" describe them
+            assert rowsValid == [i < count for i in range(16 * n)], (valid, w)
+            # a mod tile in range implies every pair tile of every wave in range
+            if rowsValid[16 * (n - 1)]:
+                assert all(SSE.modTileValidRows(waves, n, v, valid) >= 16 * (n - 1) for v in range(waves))
+
+
+@pytest.mark.parametrize("waves,n", [(2, 3), (2, 9), (4, 3), (4, 7)])
+def test_modtile_scale_bytes_model(waves, n):
+    """Pair part: plain even rule.  Mod tile: aligned read of its group, self-permute for odd waves, byte 0."""
+    for w in range(waves):
+        tiles = SSE.modTileOwnedTiles(waves, n, w)
+        regs = [_group_dword(_scale, tiles[0] // 2 + i) for i in range((n - 1) // 2)]
+        mod = _group_dword(_scale, tiles[-1] // 2)
+        mod = _perm_b32(mod, mod, SSE.scalePermSelector(w & 1))
+        for slot, tile in enumerate(tiles[:-1]):
+            for phase in (0, 1):
+                assert regs[slot // 2].to_bytes(4, "little")[slot % 2 + 2 * phase] == _scale(tile, phase)
+        for phase in (0, 1):
+            assert mod.to_bytes(4, "little")[2 * phase] == _scale(tiles[-1], phase)
+
+
+def test_modtile_mode_selection(monkeypatch):
+    from tensilelite.Common.DataType import DataType
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    def k(waveTile, waveGroup, dual=True, dest="b"):
+        d = _kernel(waveTile, {"TransposeA": True, "TransposeB": False, "DestDataType": DataType(dest),
+                               "MXBlockA": 32, "MXBlockB": 32})
+        d.update({"MIWaveGroup": list(waveGroup), "_DualPeriodMXFP8": dual})
+        return d
+    assert SSE.requestedOddScaleMode(k((5, 4), (2, 2)), 0) == "modtile"
+    assert SSE.modTileDim(k((5, 4), (2, 2)), 0) == (2, 5) and SSE.modTileDim(k((5, 4), (2, 2)), 1) is None
+    assert SSE.requestedOddScaleMode(k((5, 5), (1, 4)), 0) == "pertile"      # one wave in M
+    assert SSE.requestedOddScaleMode(k((5, 5), (1, 4)), 1) == "modtile"
+    assert SSE.requestedOddScaleMode(k((5, 4), (2, 2), dual=False), 0) == "pertile"
+    assert SSE.requestedOddScaleMode(k((5, 4), (2, 2), dest="s"), 0) == "pertile"
+    assert SSE.requestedOddScaleMode(k((1, 4), (2, 2)), 0) == "pertile"      # one-tile dimension: its own switch
+    monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV)
+    assert SSE.modTileDim(k((5, 4), (2, 2)), 0) is None
+
+
+def test_modtile_structure(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    src = _emit(gfx950_iim, assembler, _ODD_M5_2W)
+    regions = _regions(src)
+    body = regions["MAINLOOP_C0"]
+    reads = re.findall(r"ds_read_b32 (v\d+), (v\d+) offset:(\d+)\s*// scaleMXSA\[(group\d|modtile),", body)
+    assert [r[3] for r in reads] == ["group0", "group1", "modtile"], reads
+    assert reads[0][1] == reads[1][1] != reads[2][1], "the mod tile has its own address register"
+    assert reads[2][2] == "0"
+    fix = re.findall(r"v_perm_b32 (v\d+), (v\d+), (v\d+), v\d+\s*// scaleMXSA\[modtile\]", body)
+    assert fix == [(reads[2][0],) * 3], "one self-permute, on the mod tile's register"
+    assert "start-parity byte fix-up" not in src
+    # even operand rule for the pair part, byte 0 of its own register for the mod tile
+    regOf = {0: reads[0][0], 1: reads[0][0], 2: reads[1][0], 3: reads[1][0], 4: reads[2][0]}
+    seen = set()
+    for m in _MFMA.finditer(body):
+        a = int(m.group(7))
+        assert m.group(1) == regOf[a] and m.group(3) == str(a % 2)
+        seen.add(a)
+    assert seen == set(range(5))
+    # the fix-up count follows the reads in every region; none in the body that reads no scales
+    for name, text in regions.items():
+        nRead = len(re.findall(r"// scaleMXSA\[modtile,", text))
+        assert len(re.findall(r"// scaleMXSA\[modtile\]: byte fix-up", text)) == nRead, name
+    assert not re.search(r"// scaleMXSA\[modtile", regions["MAINLOOP_C1"])
+    # global read: the last strip register is per wave; guards count rows in slot order
+    assert "A: mod tile strip = W*(n-1) - p*(n-2) tiles past the partition's first row" in src
+    assert "remainder = valid rows of this wave in slot order" in src
+    # the even N dimension is untouched
+    assert "B: mod tile strip" not in src and "validN_wave = valid columns of this wave in slot order" not in src
+
+
+def test_modtile_falls_back_where_it_does_not_apply(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV, raising=False)
+    refs = {"1w": _emit(gfx950_iim, assembler, _ODD_M5_1W),
+            "du256": _emit(gfx950_iim, assembler, _ODD_M7_2W, **_DU256)}
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    assert _emit(gfx950_iim, assembler, _ODD_M5_1W) == refs["1w"], "one wave in the odd dimension: per-tile reads"
+    assert _emit(gfx950_iim, assembler, _ODD_M7_2W, **_DU256) == refs["du256"], "single-period: per-tile reads"
