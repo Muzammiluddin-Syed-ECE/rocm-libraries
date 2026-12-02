@@ -47,6 +47,12 @@ from ...Common import isMxf4SubtilePath
 #            (selector byte 0..3 picks a byte of src1, 4..7 of src0; the last
 #            register uses itself as src0, its upper tile does not exist).
 #
+#   bodies   the same aligned group reads as "perm" and no fix-up: every loop
+#            section with scaled MFMAs is emitted once per parity combination
+#            and each wave branches once to its copy (LogicalScheduler,
+#            scale bodies).  In the copy for parity p tile t uses register
+#            (t+p)//2 and byte (t+p)%2 + 2*phase.
+#
 # The mode is generator-internal and selected by TENSILE_ODD_SCALE_MODE
 # ("pertile" when unset); one value for both dimensions, or "<A>,<B>".
 #
@@ -57,7 +63,9 @@ from ...Common import isMxf4SubtilePath
 # dimension.  Its "perm" form is the general one with a single register: the
 # aligned read, then R = perm(src0=R, src1=R, sel), which for p=1 swaps the
 # two tiles' bytes ([b1, b0, b3, b2]) so the tile sits at bytes 0 and 2.
-ODD_SCALE_MODES = ("pertile", "perm", "remap")
+ODD_SCALE_MODES = ("pertile", "perm", "bodies", "remap")
+# modes that read one aligned dword per tile pair
+GROUP_READ_SCALE_MODES = ("perm", "bodies")
 ODD_SCALE_MODE_ENV = "TENSILE_ODD_SCALE_MODE"
 ODD_SCALE_ONE_TILE_MODE_ENV = "TENSILE_ODD_SCALE_ONE_TILE_MODE"
 SCALE_PERM_SEL_IDENTITY = 0x03020100
@@ -77,7 +85,7 @@ def requestedOddScaleMode(kernel, dim: int) -> str:
   """
   waveTiles = int(kernel["MIWaveTile"][dim])
   oneTile = (waveTiles == 1)
-  env, allowed = (ODD_SCALE_ONE_TILE_MODE_ENV, ("pertile", "perm")) if oneTile else (ODD_SCALE_MODE_ENV, ODD_SCALE_MODES)
+  env, allowed = (ODD_SCALE_ONE_TILE_MODE_ENV, ("pertile", "perm", "bodies")) if oneTile else (ODD_SCALE_MODE_ENV, ODD_SCALE_MODES)
   raw = os.environ.get(env, "").strip().lower()
   if not raw:
     return "pertile"
@@ -91,6 +99,8 @@ def requestedOddScaleMode(kernel, dim: int) -> str:
     return "pertile"      # deferred address setup / staged store paths are not covered
   if mode == "remap":
     return "pertile"      # not implemented
+  if mode == "bodies" and kernel.get("PrefetchAcrossPersistent"):
+    return "pertile"      # the per-NLL prefetch injection is not duplicated per body
   return mode
 
 
@@ -470,11 +480,11 @@ def finalizeOddScaleMode(writer, kernel, ti_, supported: bool):
   assert (vPar is not None) != (sPar in writer.sgprs), "scale%s: exactly one start-parity source expected" % tc_
   vSel = ti_._scalePermSelVgpr
   assert vPar is None or vPar == vSel
-  if vPar is None:
+  if vPar is None and not (supported and ti_.scaleMode == "bodies"):
     module.add(VMovB32(dst=vgpr(vSel), src=sgpr(sPar), comment="scale%s: p (workgroup starts mid-group)" % tc_))
   groupBytes = int(ti_.lrSubtileSize) * int(ti_.lrLocalSubtileGrid[1])
   if not supported:
-    assert ti_.scaleMode == "perm" and ti_._scaleModeSpareVgpr is not None, \
+    assert ti_.scaleMode in GROUP_READ_SCALE_MODES and ti_._scaleModeSpareVgpr is not None, \
         "scale%s: no fallback registers for mode %s" % (tc_, ti_.scaleMode)
     module.addComment0("scale%s: odd scale mode %s not supported for this schedule, per-tile reads" % (tc_, ti_.scaleMode))
     ti_.scaleMode = "pertile"
@@ -509,6 +519,15 @@ def finalizeOddScaleMode(writer, kernel, ti_, supported: bool):
     if ti_._scaleModeSpareVgpr is not None:
       writer.vgprPool.checkIn(ti_._scaleModeSpareVgpr)
       ti_._scaleModeSpareVgpr = None
+  elif ti_.scaleMode == "bodies":
+    # Aligned reads for both parities and no fix-up; the parity only picks the
+    # loop copy (LogicalScheduler._scaleBodyDispatch: the ScaleByteOff sgpr for
+    # a one-wave dimension, the wave index for several waves), so nothing is
+    # set up here and the parked parity is dropped.
+    for attr in ("_scalePermSelVgpr", "_scaleModeSpareVgpr"):
+      if getattr(ti_, attr) is not None:
+        writer.vgprPool.checkIn(getattr(ti_, attr))
+        setattr(ti_, attr, None)
   else:
     raise AssertionError("scale%s: unhandled odd scale mode %s" % (tc_, ti_.scaleMode))
   ti_._scaleParityVgpr = None

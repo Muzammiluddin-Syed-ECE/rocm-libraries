@@ -128,7 +128,7 @@ from .SubtileScaleEmit import (
     globalReadDoScaleSubtile, localReadDoScaleSubtile,
     globalReadScalePtrUpdates, globalReadScaleSwizzledDTLInitCommonSgpr,
     emitSubtileScaleDsRead,
-    requestedOddScaleMode, finalizeOddScaleMode,
+    requestedOddScaleMode, finalizeOddScaleMode, GROUP_READ_SCALE_MODES,
 )
 
 class ABGRTile:
@@ -829,7 +829,7 @@ class TileInfo:
       # Per-tile scale read with more than one tile per wave needs a second
       # address register for the odd-numbered tiles (see perTileScale).
       numLR = 2 if (self.perTileScale and int(self.localMMATileGrid[0]) > 1) else 1
-      if self.scaleMode == "perm":
+      if self.scaleMode in GROUP_READ_SCALE_MODES:
         # Aligned pair reads through one address register (+ its LDS swap) and a
         # persistent byte selector for the v_perm fix-up.  Off the dual-period
         # path the mode can still fall back to "pertile" once the partitioning
@@ -1586,9 +1586,9 @@ def mainLoop(writer, kernel):
   # schedule can serve it (the dimension's scale reads must come as one event
   # covering the whole dimension) is only known once it is built, so a
   # candidate is rebuilt without the tensors it reports as unsupported.
-  scalePermRequested = tuple(
-      t for t, ti in (('SA', scaleTiA), ('SB', scaleTiB))
-      if ti is not None and ti.perTileScale and not ti.scaleModeFinal and ti.scaleMode == "perm")
+  scaleModeOf = {t: ti.scaleMode for t, ti in (('SA', scaleTiA), ('SB', scaleTiB))
+                 if ti is not None and ti.perTileScale and not ti.scaleModeFinal}
+  scalePermRequested = tuple(t for t in ('SA', 'SB') if scaleModeOf.get(t) in GROUP_READ_SCALE_MODES)
   for partSizeM, partSizeN in candidates:
     scalePermTensors = scalePermRequested
     while True:
@@ -1624,7 +1624,8 @@ def mainLoop(writer, kernel):
           tailOwnTiles=tailOwnTiles,
           tailPartitionSizeN=tailPartitionSizeN,
           tailPartitionSizeM=tailPartitionSizeM,
-          scalePermTensors=tuple(scalePermTensors),
+          scalePermTensors=tuple(t for t in scalePermTensors if scaleModeOf[t] == "perm"),
+          scaleBodiesTensors=tuple(t for t in scalePermTensors if scaleModeOf[t] == "bodies"),
       )
 
       scheduler = LogicalScheduler(cfg)
@@ -1639,7 +1640,7 @@ def mainLoop(writer, kernel):
         break
   for t, ti in (('SA', scaleTiA), ('SB', scaleTiB)):
     if ti is not None:
-      finalizeOddScaleMode(writer, kernel, ti, supported=(t in scheduler.config.scalePermTensors))
+      finalizeOddScaleMode(writer, kernel, ti, supported=(t in scheduler.config.scaleGroupReadTensors))
   scheduler.allocVgprTiles(writer, tiA, tiB,
                            scaleTileInfoA=scaleTiA, scaleTileInfoB=scaleTiB)
   dtileInfo = writer.states.d.tileInfo

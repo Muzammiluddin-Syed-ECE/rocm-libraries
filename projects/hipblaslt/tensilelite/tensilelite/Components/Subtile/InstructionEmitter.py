@@ -114,6 +114,12 @@ class InstructionEmitter:
         self.hasScale = scaleTileInfoA is not None and scaleTileInfoB is not None
         # Scale tensors on the "perm" scheme (odd per-wave tile count).
         self._scalePermTensors = tuple(getattr(config, 'scalePermTensors', ()))
+        # Scale tensors on the "bodies" scheme, the start parity of the loop
+        # copy being populated ({tensor: 0|1}) and that copy's label suffix.
+        self._scaleBodiesTensors = tuple(getattr(config, 'scaleBodiesTensors', ()))
+        self._scaleGroupReadTensors = self._scalePermTensors + self._scaleBodiesTensors
+        self._scaleBody = {}
+        self._labelSuffix = ""
         self.tileInfoMap = {'A': tileInfoA, 'B': tileInfoB}
         if self.hasScale:
             self.tileInfoMap['SA'] = scaleTileInfoA
@@ -210,6 +216,16 @@ class InstructionEmitter:
                 if 'SB' in self._scalePermTensors:
                     scaleBVgpr = next(iter(self.vgprTilesSB[tile_maps['SB'][b - (b % 2)]]))
                     mSelB = b % SCALE_SUBTILES_PER_GROUP
+                # "bodies": no fix-up; this copy serves start parity p, where
+                # tile t sits in group (t+p)//2 of the wave, byte (t+p)%2.
+                if 'SA' in self._scaleBodiesTensors:
+                    pos = a + self._scaleBody.get('SA', 0)
+                    scaleAVgpr = next(iter(self.vgprTilesSA[tile_maps['SA'][pos - (pos % 2)]]))
+                    mSelA = pos % SCALE_SUBTILES_PER_GROUP
+                if 'SB' in self._scaleBodiesTensors:
+                    pos = b + self._scaleBody.get('SB', 0)
+                    scaleBVgpr = next(iter(self.vgprTilesSB[tile_maps['SB'][pos - (pos % 2)]]))
+                    mSelB = pos % SCALE_SUBTILES_PER_GROUP
                 sAsel = mSelA + mShapeA * (scalePhase % kShapeA)
                 sBsel = mSelB + mShapeB * (scalePhase % kShapeB)
             else:
@@ -283,10 +299,11 @@ class InstructionEmitter:
             for tileId in range(placement.tiles.tileId_start, placement.tiles.tileId_end, lrGran.mn):
                 kGroupIdx = k_start // ti.lrSubtileShape[1]
                 numKGroups = ti.lrLocalSubtileGrid[1]
-                if tensor in self._scalePermTensors:
+                if tensor in self._scaleGroupReadTensors:
                     # One aligned dword per tile pair, into the even tile's
-                    # register; the ScaleFixOp that follows the read orders
-                    # the bytes for a wave that starts mid-group.
+                    # register.  "perm": the ScaleFixOp that follows the read
+                    # orders the bytes for a wave that starts mid-group;
+                    # "bodies": the loop copy for that parity reads them as is.
                     if tileId % SCALE_SUBTILES_PER_GROUP:
                         continue
                     scaleGroupIdx = tileId // SCALE_SUBTILES_PER_GROUP
@@ -834,7 +851,7 @@ class InstructionEmitter:
                 for tensor, tilesList in (('SA', self.vgprTilesSA),
                                           ('SB', self.vgprTilesSB)):
                     tileIds = source.vgpr_tile_map.get(tensor, [{}])[0]
-                    if tensor in self._scalePermTensors:
+                    if tensor in self._scaleGroupReadTensors:
                         # only the even tiles' registers hold a scale dword
                         tileIds = {t: v for t, v in tileIds.items()
                                    if t % SCALE_SUBTILES_PER_GROUP == 0}
@@ -859,7 +876,7 @@ class InstructionEmitter:
                 if scaleVgprs and (subIterK % scaleStride == 0) \
                         and getattr(self.config, 'dualPeriodScale', False):
                     phaseBit = kernel["DepthU"].bit_length() - 1
-                    aligned = Label("SubtileTailScalePhase0_k%u" % subIterK, "")
+                    aligned = Label("SubtileTailScalePhase0_k%u%s" % (subIterK, self._labelSuffix), "")
                     module.add(SBitcmp1B32(
                         src0=sgpr(f"SizesSum+{writer.states.unrollIdx}"),
                         src1=phaseBit,
@@ -889,6 +906,11 @@ class InstructionEmitter:
                 self.writer.vgprPool.checkIn(bm)
             self._tail_boundaryMask = None
         return []
+
+    def setScaleBody(self, parity=None, labelSuffix=""):
+        """Select the "bodies" loop copy that the following populate() calls fill."""
+        self._scaleBody = dict(parity or {})
+        self._labelSuffix = labelSuffix
 
     def populate(self, emitted, unroll_iter=0):
         """Walk emitted partitions and fill em.instructions."""

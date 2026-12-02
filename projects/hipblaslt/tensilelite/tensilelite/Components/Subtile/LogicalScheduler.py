@@ -327,6 +327,11 @@ class SchedulerConfig:
     # first MFMA that consumes them.  The granularity stays one register per
     # tile (lrS*.mn == 1); the odd tiles' registers are idle.
     scalePermTensors: tuple = ()
+    # Scale tensors on the "bodies" scheme: the same aligned pair reads and no
+    # ScaleFixOp; the loop sections with scaled MFMAs are emitted once per
+    # start-parity combination (LogicalScheduler.scaleBodies) and the copy for
+    # parity p reads tile t from register (t+p)//2, byte (t+p)%2.
+    scaleBodiesTensors: tuple = ()
 
     # Resolve a partition spec into per-partition sizes along one dimension.
     # spec is either:
@@ -559,6 +564,11 @@ class SchedulerConfig:
             # sub-scheduler built in _build_tail_merged spans.
             return False
         return True
+
+    @property
+    def scaleGroupReadTensors(self) -> tuple:
+        """Scale tensors read as one aligned dword per tile pair ("perm" and "bodies")."""
+        return tuple(self.scalePermTensors) + tuple(self.scaleBodiesTensors)
 
     @property
     def partitionSizesM(self) -> List[int]:
@@ -1102,6 +1112,7 @@ class LogicalScheduler:
         self._tail_freed_tile_ids: Dict[str, set] = {'A': set(), 'B': set(),
                                                      'SA': set(), 'SB': set()}
         self._kernel = None
+        self._body_sfx = ""   # label suffix of the scale body being emitted
         # "perm" scale tensors this schedule cannot serve (see
         # _attach_scale_fix_ops); the caller rebuilds without them.
         self.scalePermUnsupported: set = set()
@@ -1717,8 +1728,9 @@ class LogicalScheduler:
                                         if pad_key not in active:
                                             active[pad_key] = pools[tensor].alloc()
                                 tile_map[group] = active[key]
-                            if tensor in cfg.scalePermTensors and any(
-                                    t - (t % 2) not in tile_map for t in tileRange.tileId_list):
+                            if tensor in cfg.scaleGroupReadTensors and any(
+                                    base not in tile_map for t in tileRange.tileId_list
+                                    for base in self._scale_pair_bases(tensor, t)):
                                 self.scalePermUnsupported.add(tensor)
                             slot.mfma.vgpr_tile_maps.setdefault(tensor, []).append(tile_map)
 
@@ -1973,19 +1985,19 @@ class LogicalScheduler:
                                 group = (t // gran.mn) * gran.mn
                                 pos = group_to_pos[tensor][group]
                                 tile_map[group] = _tile_id(tensor, set_idx, pos)
-                            if tensor in cfg.scalePermTensors:
-                                # A "perm" tile reads the register of its pair's
-                                # even tile, which a partition boundary can put
-                                # outside this MFMA's own range.
+                            if tensor in cfg.scaleGroupReadTensors:
+                                # A group-read tile uses the register of an even
+                                # tile of its pair, which a partition boundary
+                                # can put outside this MFMA's own range.
                                 for t in tileRange.tileId_list:
-                                    base = t - (t % 2)
-                                    if base in tile_map:
-                                        continue
-                                    if not use_global_pos[tensor]:
-                                        self.scalePermUnsupported.add(tensor)
-                                        continue
-                                    tile_map[base] = _tile_id(
-                                        tensor, set_idx, group_to_pos[tensor][base])
+                                    for base in self._scale_pair_bases(tensor, t):
+                                        if base in tile_map:
+                                            continue
+                                        if not use_global_pos[tensor]:
+                                            self.scalePermUnsupported.add(tensor)
+                                            continue
+                                        tile_map[base] = _tile_id(
+                                            tensor, set_idx, group_to_pos[tensor][base])
                             slot.mfma.vgpr_tile_maps.setdefault(
                                 tensor, []).append(tile_map)
 
@@ -3815,6 +3827,28 @@ class LogicalScheduler:
         self._emitted = all_partitions
         return all_partitions
 
+    def _scale_pair_bases(self, tensor: str, tile: int) -> tuple:
+        """Even tiles whose register a group-read tile can use.
+
+        "perm": the pair's own even tile.  "bodies": also the next even tile,
+        which holds the tile's group in the copy for a start mid-group.
+        """
+        base = tile - (tile % 2)
+        if tensor in self.config.scaleBodiesTensors and tile % 2:
+            return (base, tile + 1)
+        return (base,)
+
+    def scaleBodies(self) -> List[Dict[str, int]]:
+        """Start-parity combinations the scaled loop sections are emitted for.
+
+        One {tensor: parity} per copy, parity 0 first; [{}] (a single copy)
+        unless a scale tensor is on the "bodies" scheme.
+        """
+        bodies = [{}]
+        for tensor in self.config.scaleBodiesTensors:
+            bodies = [dict(b, **{tensor: p}) for p in (0, 1) for b in bodies]
+        return bodies
+
     def _attach_scale_fix_ops(self):
         """Put a ScaleFixOp in front of the first MFMA after each "perm" scale read.
 
@@ -3838,19 +3872,19 @@ class LogicalScheduler:
                 if slot.mfma:
                     slot.mfma.preOps = [op for op in slot.mfma.preOps
                                         if not isinstance(op, ScaleFixOp)]
-        if not cfg.scalePermTensors:
+        if not cfg.scaleGroupReadTensors:
             return
         numTiles = {'SA': cfg.numMFMATilesM, 'SB': cfg.numMFMATilesN}
         if cfg.tailOwnTiles or cfg.spanNgllMerge:
             # The four-deep tail primes its registers from a separate read pass.
-            self.scalePermUnsupported.update(cfg.scalePermTensors)
+            self.scalePermUnsupported.update(cfg.scaleGroupReadTensors)
             return
 
         events = {}
         for slots in self._partitions:
             for slot in slots:
                 for lr in slot.lrs:
-                    if lr.tensor in cfg.scalePermTensors:
+                    if lr.tensor in cfg.scaleGroupReadTensors:
                         key = (lr.tensor, lr.partition, lr.subIterK_slot, lr.mtIteration,
                                lr.tiles.subIterK_start, lr.tiles.subIterK_end)
                         events.setdefault(key, []).append(lr)
@@ -3894,8 +3928,8 @@ class LogicalScheduler:
                 if any(consumerMap.get(t, regs[t]) != regs[t] for t in range(0, numTiles[tensor], 2)):
                     self.scalePermUnsupported.add(tensor)
                 idsPerUnroll.append(ids)
-            if tensor in self.scalePermUnsupported:
-                continue
+            if tensor in self.scalePermUnsupported or tensor not in cfg.scalePermTensors:
+                continue      # "bodies" needs the whole-dimension read event but no fix-up
             dst = fixes.setdefault(first, {})
             if tensor in dst:
                 # Two events of one tensor landing on the same MFMA would have
@@ -3903,7 +3937,7 @@ class LogicalScheduler:
                 self.scalePermUnsupported.add(tensor)
                 continue
             dst[tensor] = idsPerUnroll
-        for tensor in cfg.scalePermTensors:
+        for tensor in cfg.scaleGroupReadTensors:
             if tensor not in seenTensors:
                 self.scalePermUnsupported.add(tensor)
         if self.scalePermUnsupported:
@@ -7338,7 +7372,7 @@ class LogicalScheduler:
         uf = self.unroll_factor
 
         module.addComment0("MAINLOOP")
-        loopBegin = Label("LoopBeginL", "", alignment=16)
+        loopBegin = Label("LoopBeginL" + self._body_sfx, "", alignment=16)
 
         exitValue = self.config.pgr
 
@@ -7489,118 +7523,298 @@ class LogicalScheduler:
 
         module.add(self._emitPreloopPhase(writer, kernel, plsin, endLabel))
 
-        exitLabels = [Label(f"ExitC{ui}", "") for ui in range(uf - 1)]
-        module.add(self._emitMainloopPhase(writer, kernel, plsin,
-                                           isGfx1250, exitLabels))
+        def emit_body(sfx):
+            """Mainloop copies and their NGLL/NLL exit paths, labels suffixed by sfx."""
+            body = Module("MainAndExitLoopsBody" + sfx)
+            self._body_sfx = sfx
+            exitLabels = [Label(f"ExitC{ui}" + sfx, "") for ui in range(uf - 1)]
+            body.add(self._emitMainloopPhase(writer, kernel, plsin,
+                                               isGfx1250, exitLabels))
 
-        # ── NGLL + NLL exit paths ──
-        hasNGLL = self.config.pgr >= 2
-        module.add(Label("SkipMainloop", ""))
-        if hasNGLL:
-            module.add(Label("SkipToNGLL", ""))
-
-        # _per_unroll[i] has tiles for unroll_iter=i.
-        # After mainloop C{ui}, data in LDS/vgprs corresponds to
-        # unroll_iter = (ui + pgr) % uf for NLL, (ui + 1) % uf for NGLL.
-        # NLLEarly (preloop skip) needs unroll_iter=0, i.e. _nll_per_unroll[0].
-        # We place SkipToNLL before whichever NLL block uses index 0.
-        pgr = self.config.pgr
-        last = uf - 1
-
-        # Fall-through from last mainloop copy
-        nll_ft = (last + pgr) % uf
-        # Give the staged drain the NGLL's load-free MFMAs as cover by replacing
-        # both regions with one body that runs all four of the partition's
-        # k-subiterations (build_tail_merged). Restricted to the fall-through:
-        # when nll_ft == 0 a SkipToNLL label has to sit between the two regions
-        # for the preloop-skip path to jump at, and one body swallows its target.
-        nll_ft_3d = self._nll_per_unroll[nll_ft]
-        # Must be the same predicate allocation used. Re-reading the env here is
-        # how the two silently disagreed: registers were reserved for a merged
-        # tail that was never emitted, so the kernel paid the VGPRs and kept the
-        # split schedule.
-        spanNgll = (hasNGLL and nll_ft != 0
-                    and (self._span_ngll_merge_enabled()
-                         or self._tail_own_peaks is not None)
-                    and self._tail_merged_emitted is not None
-                    )
-        # unroll_iter for the fall-through NLL. The four-deep body covers both
-        # DepthU itself, so it has no parity copies and was populated at 0.
-        # Kept separate from nll_ft, which still has to decide where the
-        # SkipToNLL label goes -- overwriting it would emit that label twice.
-        nll_ft_ui = nll_ft
-        tailPrelude = None
-        tailPlain = None
-        if spanNgll:
-            # The four-deep body is the PLSIN arm's schedule and nothing else's.
-            # A wave that fails the fused guard runs the baseline NGLL/NLL pair,
-            # built here while nll_ft_3d still names it. Those bodies were
-            # populated before the tail reallocated the tile registers, so they
-            # still read the registers the mainloop's last iteration prefetched
-            # into; the two arms alias that space but never both run.
-            tailPlain = Module(f"NLL_C{last}_PlainSplit")
-            tailPlain.addComment0(f"NGLL_C{last} (non-PLSIN arm)")
-            tailPlain.add(self._emitLoop(writer, kernel, f"NGLL_C{last}",
-                                         self._ngll_per_unroll[(last + 1) % uf]))
-            tailPlain.addComment0(f"NLL_C{last} (non-PLSIN arm)")
-            tailPlain.add(self._emitLoop(writer, kernel, f"NLL_C{last}",
-                                         inject_pap_after_nll_drain(nll_ft_3d)))
-            nll_ft_ui = 0
-            nll_ft_3d = self._tail_merged_emitted
-        if hasNGLL and not spanNgll:
-            module.addComment0(f"NGLL_C{last}")
-            module.add(self._emitNgllMaybeFused(writer, kernel, f"NGLL_C{last}",
-                                      self._ngll_per_unroll[(last + 1) % uf]))
-        if nll_ft == 0:
-            module.add(Label("SkipToNLL", ""))
-        if spanNgll:
-            tailPrelude = self._buildFourDeepTailEntry(writer, kernel, nll_ft_3d)
-        module.addComment0(f"NLL_C{last}")
-        module.add(self._emitNllMaybeFused(writer, kernel, f"NLL_C{last}",
-                                  inject_pap_after_nll_drain(nll_ft_3d),
-                                  fusedExitLabel=(plsinFusedExitLabel if plsin else None),
-                                  unroll_iter=nll_ft_ui,
-                                  storeCfg=(self._tail_merged_scheduler.config
-                                            if self._tail_own_peaks is not None
-                                            else None),
-                                  fusedPrelude=tailPrelude,
-                                  plainOverride=tailPlain))
-        module.add(self._emit_pgr2_tail_lw_align(kernel))
-        if plsin:
-            with writer.allocTmpSgpr(3, tag="nllLastExit_longBranch") as tmpSgprInfo:
-                module.add(SLongBranchPositive(endLabel, tmpSgprInfo,
-                           comment="skip other exit paths (long)"))
-        else:
-            module.add(SBranch(labelName=endLabel.getLabelName(),
-                               comment="skip other exit paths"))
-
-        for ui in range(uf - 1):
-            nll_idx = (ui + pgr) % uf
-            module.add(exitLabels[ui])
+            # ── NGLL + NLL exit paths ──
+            hasNGLL = self.config.pgr >= 2
+            body.add(Label("SkipMainloop" + sfx, ""))
             if hasNGLL:
-                module.addComment0(f"NGLL_C{ui}")
-                module.add(self._emitNgllMaybeFused(writer, kernel, f"NGLL_C{ui}",
-                                          self._ngll_per_unroll[(ui + 1) % uf]))
-            if nll_idx == 0:
-                module.add(Label("SkipToNLL", ""))
-            module.addComment0(f"NLL_C{ui}")
-            module.add(self._emitNllMaybeFused(writer, kernel, f"NLL_C{ui}",
-                                      inject_pap_after_nll_drain(self._nll_per_unroll[nll_idx]),
+                body.add(Label("SkipToNGLL" + sfx, ""))
+
+            # _per_unroll[i] has tiles for unroll_iter=i.
+            # After mainloop C{ui}, data in LDS/vgprs corresponds to
+            # unroll_iter = (ui + pgr) % uf for NLL, (ui + 1) % uf for NGLL.
+            # NLLEarly (preloop skip) needs unroll_iter=0, i.e. _nll_per_unroll[0].
+            # We place SkipToNLL before whichever NLL block uses index 0.
+            pgr = self.config.pgr
+            last = uf - 1
+
+            # Fall-through from last mainloop copy
+            nll_ft = (last + pgr) % uf
+            # Give the staged drain the NGLL's load-free MFMAs as cover by replacing
+            # both regions with one body that runs all four of the partition's
+            # k-subiterations (build_tail_merged). Restricted to the fall-through:
+            # when nll_ft == 0 a SkipToNLL label has to sit between the two regions
+            # for the preloop-skip path to jump at, and one body swallows its target.
+            nll_ft_3d = self._nll_per_unroll[nll_ft]
+            # Must be the same predicate allocation used. Re-reading the env here is
+            # how the two silently disagreed: registers were reserved for a merged
+            # tail that was never emitted, so the kernel paid the VGPRs and kept the
+            # split schedule.
+            spanNgll = (hasNGLL and nll_ft != 0
+                        and (self._span_ngll_merge_enabled()
+                             or self._tail_own_peaks is not None)
+                        and self._tail_merged_emitted is not None
+                        )
+            # unroll_iter for the fall-through NLL. The four-deep body covers both
+            # DepthU itself, so it has no parity copies and was populated at 0.
+            # Kept separate from nll_ft, which still has to decide where the
+            # SkipToNLL label goes -- overwriting it would emit that label twice.
+            nll_ft_ui = nll_ft
+            tailPrelude = None
+            tailPlain = None
+            if spanNgll:
+                # The four-deep body is the PLSIN arm's schedule and nothing else's.
+                # A wave that fails the fused guard runs the baseline NGLL/NLL pair,
+                # built here while nll_ft_3d still names it. Those bodies were
+                # populated before the tail reallocated the tile registers, so they
+                # still read the registers the mainloop's last iteration prefetched
+                # into; the two arms alias that space but never both run.
+                tailPlain = Module(f"NLL_C{last}_PlainSplit")
+                tailPlain.addComment0(f"NGLL_C{last} (non-PLSIN arm)")
+                tailPlain.add(self._emitLoop(writer, kernel, f"NGLL_C{last}",
+                                             self._ngll_per_unroll[(last + 1) % uf]))
+                tailPlain.addComment0(f"NLL_C{last} (non-PLSIN arm)")
+                tailPlain.add(self._emitLoop(writer, kernel, f"NLL_C{last}",
+                                             inject_pap_after_nll_drain(nll_ft_3d)))
+                nll_ft_ui = 0
+                nll_ft_3d = self._tail_merged_emitted
+            if hasNGLL and not spanNgll:
+                body.addComment0(f"NGLL_C{last}")
+                body.add(self._emitNgllMaybeFused(writer, kernel, f"NGLL_C{last}",
+                                          self._ngll_per_unroll[(last + 1) % uf]))
+            if nll_ft == 0:
+                body.add(Label("SkipToNLL" + sfx, ""))
+            if spanNgll:
+                tailPrelude = self._buildFourDeepTailEntry(writer, kernel, nll_ft_3d)
+            body.addComment0(f"NLL_C{last}")
+            body.add(self._emitNllMaybeFused(writer, kernel, f"NLL_C{last}",
+                                      inject_pap_after_nll_drain(nll_ft_3d),
                                       fusedExitLabel=(plsinFusedExitLabel if plsin else None),
-                                      unroll_iter=nll_idx))
-            module.add(self._emit_pgr2_tail_lw_align(kernel))
-            if ui < uf - 2:
-                if plsin:
-                    with writer.allocTmpSgpr(3, tag="nllExit_longBranch") as tmpSgprInfo:
-                        module.add(SLongBranchPositive(endLabel, tmpSgprInfo,
-                                   comment="skip other exit paths (long)"))
-                else:
-                    module.add(SBranch(labelName=endLabel.getLabelName(),
-                                       comment="skip other exit paths"))
+                                      unroll_iter=nll_ft_ui,
+                                      storeCfg=(self._tail_merged_scheduler.config
+                                                if self._tail_own_peaks is not None
+                                                else None),
+                                      fusedPrelude=tailPrelude,
+                                      plainOverride=tailPlain))
+            body.add(self._emit_pgr2_tail_lw_align(kernel))
+            if plsin:
+                with writer.allocTmpSgpr(3, tag="nllLastExit_longBranch") as tmpSgprInfo:
+                    body.add(SLongBranchPositive(endLabel, tmpSgprInfo,
+                               comment="skip other exit paths (long)"))
+            else:
+                body.add(SBranch(labelName=endLabel.getLabelName(),
+                                   comment="skip other exit paths"))
+
+            for ui in range(uf - 1):
+                nll_idx = (ui + pgr) % uf
+                body.add(exitLabels[ui])
+                if hasNGLL:
+                    body.addComment0(f"NGLL_C{ui}")
+                    body.add(self._emitNgllMaybeFused(writer, kernel, f"NGLL_C{ui}",
+                                              self._ngll_per_unroll[(ui + 1) % uf]))
+                if nll_idx == 0:
+                    body.add(Label("SkipToNLL" + sfx, ""))
+                body.addComment0(f"NLL_C{ui}")
+                body.add(self._emitNllMaybeFused(writer, kernel, f"NLL_C{ui}",
+                                          inject_pap_after_nll_drain(self._nll_per_unroll[nll_idx]),
+                                          fusedExitLabel=(plsinFusedExitLabel if plsin else None),
+                                          unroll_iter=nll_idx))
+                body.add(self._emit_pgr2_tail_lw_align(kernel))
+                if ui < uf - 2:
+                    if plsin:
+                        with writer.allocTmpSgpr(3, tag="nllExit_longBranch") as tmpSgprInfo:
+                            body.add(SLongBranchPositive(endLabel, tmpSgprInfo,
+                                       comment="skip other exit paths (long)"))
+                    else:
+                        body.add(SBranch(labelName=endLabel.getLabelName(),
+                                           comment="skip other exit paths"))
+
+            return body
+
+        bodies = self.scaleBodies()
+        if len(bodies) == 1:
+            module.add(emit_body(""))
+        else:
+            self._emitScaleBodies(writer, kernel, module, emit_body, endLabel, hasNGLL=self.config.pgr >= 2)
+        self._body_sfx = ""
 
         module.add(endLabel)
 
         return module
+
+    # ── Scale bodies ("bodies" scheme for odd MIWaveTile MX scales) ──────────
+
+    @staticmethod
+    def _scale_body_suffix(qi: int) -> str:
+        """Label suffix of scale body qi; body 0 keeps the plain names when it is the only one."""
+        return "_SP%d" % qi
+
+    def _scaleBodyDispatch(self, writer, kernel, targets, fallthrough=None, longBranch=False):
+        """Branch this wave to targets[q] for its start-parity combination q.
+
+        q is the body index of scaleBodies(): bit i is the parity of the i-th
+        "bodies" tensor.  A one-wave dimension starts mid-group on odd
+        workgroups (the ScaleByteOff sgpr).  With several waves the wave count
+        is even and the per-wave tile count odd, so wave w of the dimension
+        starts mid-group when w is odd: a bit of the wave's first Serial, read
+        into a scratch sgpr (sgprs are per wave, so waves of one workgroup can
+        take different copies).  The copy named by `fallthrough` must follow
+        the dispatch directly and gets no branch.
+        """
+        from rocisa.container import vgpr
+        from rocisa.instruction import VReadfirstlaneB32
+        k = self._kernel
+        waveBits = int(k["WavefrontSize"]).bit_length() - 1
+        wgM = int(k["MIWaveGroup"][0])
+        # Serial = wave * WavefrontSize + lane, wave = waveM + wgM * waveN
+        serialBit = {'MXSA': waveBits, 'MXSB': waveBits + wgM.bit_length() - 1}
+        from rocisa.container import sgpr
+        from rocisa.instruction import SBranch, SLongBranchPositive
+        tcs = [{'SA': 'MXSA', 'SB': 'MXSB'}[t] for t in self.config.scaleBodiesTensors]
+        module = Module("ScaleBodyDispatch")
+
+        def jump(q):
+            if q == fallthrough:
+                return
+            if longBranch:
+                with writer.allocTmpSgpr(3, tag="scaleBodyDispatch_longBranch") as tmpSgprInfo:
+                    module.add(SLongBranchPositive(targets[q], tmpSgprInfo, comment="scale body %d (long)" % q))
+            else:
+                module.add(SBranch(labelName=targets[q].getLabelName(), comment="scale body %d" % q))
+
+        def test(tc):
+            name = "ScaleByteOff%s" % tc
+            if name in writer.sgprs:
+                module.add(SBitcmp1B32(src0=sgpr(name), src1=0,
+                                       comment="scale%s: start mid-group? (workgroup parity)" % tc))
+                return
+            assert int(k["MIWaveGroup"][0 if tc == 'MXSA' else 1]) > 1
+            with writer.allocTmpSgpr(1, tag="scaleBodyDispatch_serial") as tmp:
+                module.add(VReadfirstlaneB32(dst=sgpr(tmp.idx), src=vgpr("Serial"),
+                                             comment="scale%s: this wave's first Serial" % tc))
+                module.add(SBitcmp1B32(src0=sgpr(tmp.idx), src1=serialBit[tc],
+                                       comment="scale%s: start mid-group? (wave parity)" % tc))
+
+        def condJump(tc, label, comment):
+            test(tc)
+            if longBranch:
+                module.add(writer.longBranchScc1(label, posNeg=1, comment=comment + " (long)"))
+            else:
+                module.add(SCBranchSCC1(labelName=label.getLabelName(), comment=comment))
+
+        from rocisa.instruction import SCBranchSCC1
+        from rocisa.code import Label
+        if len(tcs) == 1:
+            condJump(tcs[0], targets[1], "scale body 1")
+            jump(0)
+        else:
+            assert len(tcs) == 2
+            hi = Label(writer.labels.getNameInc("ScaleBodyDispatchHi"), "")
+            test(tcs[1])
+            module.add(SCBranchSCC1(labelName=hi.getLabelName(), comment="bodies 2 and 3"))
+            condJump(tcs[0], targets[1], "scale body 1")
+            if fallthrough == 0:
+                # body 0 must directly follow the whole dispatch: reach it over the hi half
+                lo = Label(writer.labels.getNameInc("ScaleBodyDispatchLo"), "")
+                module.add(SBranch(labelName=lo.getLabelName(), comment="scale body 0 follows"))
+                module.add(hi)
+                condJump(tcs[0], targets[3], "scale body 3")
+                jump(2)
+                module.add(lo)
+            else:
+                jump(0)
+                module.add(hi)
+                condJump(tcs[0], targets[3], "scale body 3")
+                jump(2)
+        return module
+
+    @staticmethod
+    def _checkScaleBodiesAlike(copies, what):
+        """The copies of a scaled loop section may differ only in MFMA scale operands and labels.
+
+        Waves of one workgroup can run different copies, so every copy must
+        issue the same sequence of barriers, global reads, local reads and
+        waits (and everything else).
+        """
+        import re
+        mfma = re.compile(r"^(v_mfma_scale\S*\s+[^,]+,[^,]+,[^,]+,[^,]+,)\s*v\d+,\s*v\d+\s+op_sel:\[\d,\d\](.*)$")
+
+        def norm(module):
+            out = []
+            for item in module.flatitems():
+                text = re.sub(r"_SP\d+", "", str(item).split("//")[0].strip())
+                m = mfma.match(text)
+                out.append(m.group(1) + " <scale>" + m.group(2) if m else text)
+            return out
+        ref = norm(copies[0])
+        assert any("<scale>" in l for l in ref), "%s: no scaled MFMA found in a scale body" % what
+        for qi, other in enumerate(copies[1:], 1):
+            got = norm(other)
+            assert len(got) == len(ref), "%s: scale body %d has %d instructions, body 0 has %d" % (what, qi, len(got), len(ref))
+            for i, (x, y) in enumerate(zip(ref, got)):
+                assert x == y, "%s: scale body %d differs from body 0 at instruction %d:\n  %s\n  %s" % (what, qi, i, x, y)
+
+    def _emitScaleBodies(self, writer, kernel, module, emit_body, endLabel, hasNGLL):
+        """Emit the mainloop / NGLL / NLL section once per scale body, with its dispatch.
+
+        Layout (PRELOOP stays common and keeps its exits to the plain labels):
+
+            PRELOOP ...                       falls into the main dispatch
+            branch MainEntry
+          SkipMainloop / SkipToNGLL:          dispatch -> SkipToNGLL_SPq (SkipMainloop_SPq without an NGLL)
+          SkipToNLL:                          dispatch -> SkipToNLL_SPq
+          MainEntry:                          dispatch -> LoopBeginL_SPq (body 0 follows)
+            body 0 ... branch SkipToEnd
+            body 1 ... branch SkipToEnd
+            ...
+          SkipToEnd:
+        """
+        from rocisa.code import Label
+        from rocisa.instruction import SBranch, SLongBranchPositive
+        bodies = self.scaleBodies()
+        copies, saved = [], (self._emitted_per_unroll, self._ngll_per_unroll, self._nll_per_unroll)
+        for qi in range(len(bodies)):
+            (self._emitted_per_unroll, self._ngll_per_unroll,
+             self._nll_per_unroll) = self._scale_body_copies[qi]
+            copies.append(emit_body(self._scale_body_suffix(qi)))
+        self._emitted_per_unroll, self._ngll_per_unroll, self._nll_per_unroll = saved
+        self._checkScaleBodiesAlike(copies, "MAINLOOP/NGLL/NLL")
+
+        # Short branches reach +-32767 words; an instruction is at most three
+        # words here (MFMA with a literal never occurs), so two words each is
+        # a safe size estimate with the margin below.
+        words = sum(2 * len(list(c.flatitems())) for c in copies)
+        longBranch = words > 24000
+
+        sfxs = [self._scale_body_suffix(qi) for qi in range(len(bodies))]
+        mainEntry = Label("ScaleBodyMainEntry", "")
+        module.add(SBranch(labelName=mainEntry.getLabelName(), comment="to the scale body of this wave"))
+        module.add(Label("SkipMainloop", ""))
+        skipName = "SkipToNGLL" if hasNGLL else "SkipMainloop"
+        if hasNGLL:
+            module.add(Label("SkipToNGLL", ""))
+        module.add(self._scaleBodyDispatch(writer, kernel, [Label(skipName + x, "") for x in sfxs], longBranch=longBranch))
+        module.add(Label("SkipToNLL", ""))
+        module.add(self._scaleBodyDispatch(writer, kernel, [Label("SkipToNLL" + x, "") for x in sfxs], longBranch=longBranch))
+        module.add(mainEntry)
+        module.add(self._scaleBodyDispatch(writer, kernel, [Label("LoopBeginL" + x, "") for x in sfxs],
+                                           fallthrough=0, longBranch=longBranch))
+        for qi, body in enumerate(copies):
+            module.addComment0("scale body %d: %s" % (qi, bodies[qi]))
+            module.add(body)
+            if qi + 1 < len(copies):
+                if longBranch:
+                    with writer.allocTmpSgpr(3, tag="scaleBody_longBranch") as tmpSgprInfo:
+                        module.add(SLongBranchPositive(endLabel, tmpSgprInfo, comment="scale body %d done (long)" % qi))
+                else:
+                    module.add(SBranch(labelName=endLabel.getLabelName(), comment="scale body %d done" % qi))
 
     def emitTailLoop(self, writer, kernel):
         """Emit the tail loop body only (no counter setup, no skip branch).
@@ -7612,6 +7826,9 @@ class LogicalScheduler:
         """
         assert self._emitter is not None, \
             "populate_instructions() must be called first"
+
+        from rocisa.code import Label
+        from rocisa.instruction import SBranch
 
         module = Module("TailLoop")
 
@@ -7628,10 +7845,34 @@ class LogicalScheduler:
         # the mask vgprs (kReg, vDiff, …) that init allocates.
         for inst in self._emitter.emit_mask_k_init():
             module.add(inst)
-        self._emitter.populate(self._tailloop_emitted, unroll_iter=0)
-        module.add(self._emitLoop(writer, kernel, "TAILLOOP",
-                                  self._tailloop_emitted,
-                                  schedule=False))
+        bodies = self.scaleBodies()
+        if len(bodies) == 1:
+            self._emitter.populate(self._tailloop_emitted, unroll_iter=0)
+            module.add(self._emitLoop(writer, kernel, "TAILLOOP",
+                                      self._tailloop_emitted,
+                                      schedule=False))
+        else:
+            # One tail body per scale body; the K mask setup above and its
+            # release below are shared.
+            joinLabel = Label("TailScaleBodyJoin", "")
+            copies = []
+            for qi, parity in enumerate(bodies):
+                self._emitter.setScaleBody(parity, self._scale_body_suffix(qi))
+                tail = copy.deepcopy(self._tailloop_emitted)
+                self._emitter.populate(tail, unroll_iter=0)
+                copies.append(self._emitLoop(writer, kernel, "TAILLOOP", tail, schedule=False))
+            self._emitter.setScaleBody()
+            self._checkScaleBodiesAlike(copies, "TAILLOOP")
+            entries = [Label("TailScaleBody" + self._scale_body_suffix(qi), "") for qi in range(len(bodies))]
+            module.add(self._scaleBodyDispatch(writer, kernel, entries, fallthrough=0))
+            for qi, tail in enumerate(copies):
+                module.addComment0("TAILLOOP scale body %d: %s" % (qi, bodies[qi]))
+                module.add(entries[qi])
+                module.add(tail)
+                if qi + 1 < len(copies):
+                    module.add(SBranch(labelName=joinLabel.getLabelName(),
+                                       comment="scale body %d done" % qi))
+            module.add(joinLabel)
         for inst in self._emitter.emit_mask_k_done():
             module.add(inst)
         return module
@@ -7811,12 +8052,13 @@ class LogicalScheduler:
                         group_id[tensor][g] = len(group_id[tensor])
                     m[g] = group_id[tensor][g]
                 tile_maps[pi][tensor] = [m]
-        for tensor in cfg.scalePermTensors:
-            # "perm": a tile reads the register of its pair's even tile.
+        for tensor in cfg.scaleGroupReadTensors:
+            # a group-read tile uses the register of an even tile of its pair
             for pi in range(numP):
                 m = tile_maps[pi][tensor][0]
                 for g in list(m):
-                    m.setdefault(g - (g % 2), group_id[tensor][g - (g % 2)])
+                    for base in self._scale_pair_bases(tensor, g):
+                        m.setdefault(base, group_id[tensor][base])
         peaks = {t: len(group_id[t]) for t in lr_grans}
         return tile_maps, peaks
 
@@ -7939,21 +8181,28 @@ class LogicalScheduler:
 
         emitter.populate(self._preloop_emitted, unroll_iter=0)
 
-        self._emitted_per_unroll = []
-        self._ngll_per_unroll = []
-        self._nll_per_unroll = []
-        for ui in range(self.unroll_factor):
-            em_copy = copy.deepcopy(self._emitted)
-            emitter.populate(em_copy, unroll_iter=ui)
-            self._emitted_per_unroll.append(em_copy)
+        # One set of loop copies per scale body ("bodies" scheme: one per
+        # start-parity combination; a single set otherwise).
+        self._scale_body_copies = []
+        for qi, parity in enumerate(self.scaleBodies()):
+            emitter.setScaleBody(parity, self._scale_body_suffix(qi))
+            per_unroll = ([], [], [])
+            for ui in range(self.unroll_factor):
+                em_copy = copy.deepcopy(self._emitted)
+                emitter.populate(em_copy, unroll_iter=ui)
+                per_unroll[0].append(em_copy)
 
-            ngll_copy = copy.deepcopy(self._ngll_emitted)
-            emitter.populate(ngll_copy, unroll_iter=ui)
-            self._ngll_per_unroll.append(ngll_copy)
+                ngll_copy = copy.deepcopy(self._ngll_emitted)
+                emitter.populate(ngll_copy, unroll_iter=ui)
+                per_unroll[1].append(ngll_copy)
 
-            nll_copy = copy.deepcopy(self._nll_emitted)
-            emitter.populate(nll_copy, unroll_iter=ui)
-            self._nll_per_unroll.append(nll_copy)
+                nll_copy = copy.deepcopy(self._nll_emitted)
+                emitter.populate(nll_copy, unroll_iter=ui)
+                per_unroll[2].append(nll_copy)
+            self._scale_body_copies.append(per_unroll)
+        emitter.setScaleBody()
+        (self._emitted_per_unroll, self._ngll_per_unroll,
+         self._nll_per_unroll) = self._scale_body_copies[0]
 
         # The four-deep tail is built here rather than in build() so it sees the
         # same post-assign_vgpr_tiles state the other variants do. It has no
