@@ -5172,8 +5172,8 @@ class GlobalWriteBatchWriter:
     is not a mod tile.
     """
     modM = modTileDim(self.kernel, 0)
-    if modM is None or not self.kernel.get("UseSubtileImpl"):
-      return None
+    if modM is None or not self.kernel.get("UseSubtileImpl") or not self.ss.optSingleColVgpr:
+      return None    # the per-element (edge) form reads through the element's own coord0
     assert dim == 0, "modtile: vector reads along the N dimension are not supported"
     numWaves, waveTiles = modM
     matM = self.kernel["MatrixInstM"]

@@ -22820,7 +22820,10 @@ class KernelWriterAssembly(KernelWriter):
                wsOffset=0, overrideAfterPrimerRows=0, comment="addStore", forceSlc: bool = False,
                peerD: bool = False):
     addrIdx, bytesPerRow = None, 0
-    if kernel["BufferStore"] and kernel.get("UseSubtileImpl"):
+    # Only where the slot is addressed as shared base + static offset; the
+    # per-element (edge) form derives the address from the element's coord0,
+    # which AddrCalculation.emitAddressCoordIncrement has already moved.
+    if kernel["BufferStore"] and kernel.get("UseSubtileImpl") and ss.optSingleColVgpr:
       if tc == 'D':
         addrIdx, bytesPerRow = addrCalc.addrDVgpr, self.states.bpeCexternal
       elif tc == 'TD':
@@ -22836,7 +22839,7 @@ class KernelWriterAssembly(KernelWriter):
   def readInput(self, kernel, ss, tc: str, dataType, addrCalc, vc0, data, gwvw, addr, tmpS01,
                 elementIdx=None, batchIdx=None, overrideAfterPrimerRows=0):
     addrIdx, bytesPerRow = None, 0
-    if kernel["BufferStore"] and kernel.get("UseSubtileImpl") and tc not in ('E', 'Gate', 'WS'):
+    if kernel["BufferStore"] and kernel.get("UseSubtileImpl") and ss.optSingleColVgpr and tc not in ('E', 'Gate', 'WS'):
       addrIdx = addr
       if dataType == kernel["ProblemType"]["ComputeDataType"]:
         bytesPerRow = self.states.bpeCinternal

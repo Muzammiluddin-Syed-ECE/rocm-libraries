@@ -111,6 +111,44 @@ class AddrCalculation:
                 module.add(VAddI32(dst=destV, src0=src0, src1=sgpr(tmpS01), comment=comment))
         return module
 
+    def _modTileWaveDistance(self, module, kernel, dim, unit):
+        """Per-wave distance of a "modtile" wave's mod tile from "pair-part base + slot offset", in an sgpr.
+
+        (W-1)*(n-1) - w*(n-2) tiles of dimension dim (SubtileScaleEmit, modtile),
+        scaled by `unit` per row / column.  The caller checks the sgpr back in.
+        """
+        numWaves, waveTiles = modTileDim(kernel, dim)
+        tile = (kernel["MatrixInstM"] if dim == 0 else kernel["MatrixInstN"]) * unit
+        kw = self.kernelWriter
+        sMod = kw.sgprPool.checkOut(1, "modTileWaveDistance", preventOverflow=False)
+        waveShift = int(log2(kernel["WavefrontSize"])) + (int(log2(kernel["MIWaveGroup"][0])) if dim == 1 else 0)
+        module.add(_VReadfirstlaneB32Mod(dst=sgpr(sMod), src=vgpr("Serial"), comment="mod tile: this wave's first Serial"))
+        module.add(_SLShiftRightB32Mod(dst=sgpr(sMod), src=sgpr(sMod), shiftHex=waveShift, comment="waveId along dim %u" % dim))
+        if dim == 0:
+            module.add(SAndB32(dst=sgpr(sMod), src0=sgpr(sMod), src1=numWaves - 1, comment="waveId0"))
+        module.add(SMulI32(dst=sgpr(sMod), src0=sgpr(sMod), src1=(waveTiles - 2) * tile, comment="w * (n-2) tiles"))
+        module.add(SSubU32(dst=sgpr(sMod), src0=(numWaves - 1) * (waveTiles - 1) * tile, src1=sgpr(sMod),
+                           comment="mod tile: (W-1)*(n-1) - w*(n-2) tiles past the slot offset"))
+        return sMod
+
+    def _modTileStep(self, kernel, dim, rowInc=None):
+        """+1 / -1 when this element steps onto / off its wave's mod tile along dim, else 0.
+
+        dim 0: the element is the mod slot (the M offset is applied per element).
+        dim 1: the column cursor moves by rowInc onto or off the mod tile.
+        """
+        mod = modTileDim(kernel, dim)
+        if mod is None:
+            return 0
+        if dim == 0:
+            return 1 if self.coordOffset0 // kernel["MatrixInstM"] == mod[1] - 1 else 0
+        if not rowInc:
+            return 0
+        matN = kernel["MatrixInstN"]
+        onMod = self.coordOffset1 // matN == mod[1] - 1
+        wasOnMod = (self.coordOffset1 - rowInc) // matN == mod[1] - 1
+        return int(onMod) - int(wasOnMod)
+
     def emitCoord1Advance(self, rowInc, tmpS01, d0=0, vc0=0, comment=None, scomment=None):
         """
         Advance the shared coord1 VGPR (kernelWriter.vgprs.coord1) in place by
@@ -238,6 +276,14 @@ class AddrCalculation:
                 module.add(SMovB32(dst=sgpr(tmpS01), src=self.coordOffset0, comment="coordOffset0 d0=%u vc0=%u"%(d0, vc0)))
                 module.add(VAddCOU32(dst=vgpr(self.coord0Vgpr), dst1=VCC(), src0=vgpr(kw.vgprs.coord0), src1=sgpr(tmpS01), \
                           comment="coord0.2: coord0 += d0*sg0*VW + vc0"))
+            if self._modTileStep(kernel, 0):
+                # "modtile" ownership: this slot is the wave's mod tile; the range
+                # mask and the address both derive from this coordinate.
+                assert self.coord0Vgpr == tmpVgpr
+                sMod = self._modTileWaveDistance(module, kernel, 0, 1)
+                module.add(VAddU32(dst=vgpr(self.coord0Vgpr), src0=vgpr(self.coord0Vgpr), src1=sgpr(sMod),
+                                   comment="coord0 of the wave's mod tile"))
+                kw.sgprPool.checkIn(sMod)
 
             if self.newCoord1:
                 if not kernel["BufferStore"] or updateCoord1:
@@ -250,6 +296,14 @@ class AddrCalculation:
                         # self.coord1Vgpr == kernelWriter.vgprs.coord1 (set in
                         # AsmStoreState), so this is an in-place advance.
                         module.add(self.emitCoord1Advance(self.rowInc, tmpS01, d0, vc0))
+                        step = self._modTileStep(kernel, 1, self.rowInc)
+                        if step:
+                            # "modtile" ownership along N: coord1 onto / off the wave's mod tile
+                            sMod = self._modTileWaveDistance(module, kernel, 1, 1)
+                            inst = VAddU32 if step > 0 else VSubU32
+                            module.add(inst(dst=vgpr(kw.vgprs.coord1), src0=vgpr(kw.vgprs.coord1), src1=sgpr(sMod),
+                                            comment="coord1 %s the wave's mod tile" % ("onto" if step > 0 else "off")))
+                            kw.sgprPool.checkIn(sMod)
         return module
 
     def getRowPtr(self, kw, tc):
@@ -720,6 +774,20 @@ class AddrCalculation:
                 # Per-element cross-row advance via the canonical single-source helper
                 # (also used by the CLS look-ahead in GlobalWriteBatch.emit()).
                 module.add(self.emitRowPtrAdvance(kernel, ss, tmpS01, self.rowInc, lookahead=False))
+                step = self._modTileStep(kernel, 1, self.rowInc)
+                if step:
+                    # "modtile" ownership along N: the row pointers onto / off the wave's mod tile
+                    assert len(kernel["PackedC1IndicesX"]) == 1
+                    strideChar = kw.states.indexChars[kernel["PackedC1IndicesX"][0]]
+                    inst = VAddU32 if step > 0 else VSubU32
+                    sMod = self._modTileWaveDistance(module, kernel, 1, 1)
+                    sTmp = kw.sgprPool.checkOut(1, "modTileRowPtr", preventOverflow=False)
+                    for ptr, stride in ((kw.vgprs.cinRowPtr, "StrideC%s" % strideChar), (kw.vgprs.coutRowPtrD, "StrideD%s" % strideChar)):
+                        module.add(SMulI32(dst=sgpr(sTmp), src0=sgpr(sMod), src1=sgpr(stride), comment="mod tile distance * %s" % stride))
+                        module.add(inst(dst=vgpr(ptr), src0=vgpr(ptr), src1=sgpr(sTmp),
+                                        comment="row pointer %s the wave's mod tile" % ("onto" if step > 0 else "off")))
+                    kw.sgprPool.checkIn(sTmp)
+                    kw.sgprPool.checkIn(sMod)
 
         # Shift Pointer for MFMA:
         #   For MFMA shift pointer, correct data is stored in another thread.
