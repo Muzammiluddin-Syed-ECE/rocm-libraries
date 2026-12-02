@@ -833,8 +833,12 @@ class InstructionEmitter:
                 scaleVgprs = []
                 for tensor, tilesList in (('SA', self.vgprTilesSA),
                                           ('SB', self.vgprTilesSB)):
-                    liveIds = sorted(set(
-                        source.vgpr_tile_map.get(tensor, [{}])[0].values()))
+                    tileIds = source.vgpr_tile_map.get(tensor, [{}])[0]
+                    if tensor in self._scalePermTensors:
+                        # only the even tiles' registers hold a scale dword
+                        tileIds = {t: v for t, v in tileIds.items()
+                                   if t % SCALE_SUBTILES_PER_GROUP == 0}
+                    liveIds = sorted(set(tileIds.values()))
                     for tid in liveIds:
                         for v in list(tilesList[tid]):
                             scaleVgprs.append(v)

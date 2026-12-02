@@ -49,8 +49,17 @@ from ...Common import isMxf4SubtilePath
 #
 # The mode is generator-internal and selected by TENSILE_ODD_SCALE_MODE
 # ("pertile" when unset); one value for both dimensions, or "<A>,<B>".
+#
+# A one-tile dimension (MIWaveTile 1, the 16-wide tiles) has a single register
+# and its "pertile" form is one read, byte-late for a start mid-group.  It is
+# switched separately, by TENSILE_ODD_SCALE_ONE_TILE_MODE (same syntax, values
+# "pertile" and "perm"), so that it does not ride on the mode of the other
+# dimension.  Its "perm" form is the general one with a single register: the
+# aligned read, then R = perm(src0=R, src1=R, sel), which for p=1 swaps the
+# two tiles' bytes ([b1, b0, b3, b2]) so the tile sits at bytes 0 and 2.
 ODD_SCALE_MODES = ("pertile", "perm", "remap")
 ODD_SCALE_MODE_ENV = "TENSILE_ODD_SCALE_MODE"
+ODD_SCALE_ONE_TILE_MODE_ENV = "TENSILE_ODD_SCALE_ONE_TILE_MODE"
 SCALE_PERM_SEL_IDENTITY = 0x03020100
 SCALE_PERM_SEL_DELTA = 0x03010301
 
@@ -66,16 +75,18 @@ def requestedOddScaleMode(kernel, dim: int) -> str:
   Returns "pertile" for anything the requested mode does not cover up front;
   schedule-dependent limits are applied later by finalizeOddScaleMode.
   """
-  raw = os.environ.get(ODD_SCALE_MODE_ENV, "").strip().lower()
+  waveTiles = int(kernel["MIWaveTile"][dim])
+  oneTile = (waveTiles == 1)
+  env, allowed = (ODD_SCALE_ONE_TILE_MODE_ENV, ("pertile", "perm")) if oneTile else (ODD_SCALE_MODE_ENV, ODD_SCALE_MODES)
+  raw = os.environ.get(env, "").strip().lower()
   if not raw:
     return "pertile"
   parts = [x.strip() for x in raw.split(",")]
   mode = parts[dim] if len(parts) > 1 else parts[0]
-  if mode not in ODD_SCALE_MODES:
-    raise ValueError("%s=%r: expected one of %s" % (ODD_SCALE_MODE_ENV, raw, ", ".join(ODD_SCALE_MODES)))
-  waveTiles = int(kernel["MIWaveTile"][dim])
-  if waveTiles % 2 == 0 or waveTiles < 3:
-    return "pertile"      # even tiles have no parity; the 16-wide tile keeps its one read
+  if mode not in allowed or len(parts) > 2:
+    raise ValueError("%s=%r: expected one of %s" % (env, raw, ", ".join(allowed)))
+  if waveTiles % 2 == 0:
+    return "pertile"      # even tiles have no parity
   if isMxf4SubtilePath(kernel):
     return "pertile"      # deferred address setup / staged store paths are not covered
   if mode == "remap":
@@ -467,20 +478,27 @@ def finalizeOddScaleMode(writer, kernel, ti_, supported: bool):
         "scale%s: no fallback registers for mode %s" % (tc_, ti_.scaleMode)
     module.addComment0("scale%s: odd scale mode %s not supported for this schedule, per-tile reads" % (tc_, ti_.scaleMode))
     ti_.scaleMode = "pertile"
-    # The selector register (holding p) becomes the odd tiles' address and the
-    # spare its swap.
-    vO = vSel
-    ti_._sharedVgprLROffset.append(vO)
-    ti_._sharedVgprLROffsetSwap.append(ti_._scaleModeSpareVgpr)
-    ti_._scalePermSelVgpr = None
-    ti_._scaleModeSpareVgpr = None
-    # even tiles: base + p (same group, byte p)
-    # odd tiles:  base + (p ? group : 1) = (base + p) + p * (group - 2) + 1
-    module.add(VAddU32(dst=vgpr(vE), src0=vgpr(vE), src1=vgpr(vO), comment="scale%s even tiles: += p (byte-rotated LR)" % tc_))
-    module.add(VMovB32(dst=vgpr(vSwapE), src=hex(groupBytes - 2), comment="scale%s: group bytes - 2" % tc_))
-    module.add(VMulLOU32(dst=vgpr(vO), src0=vgpr(vSwapE), src1=vgpr(vO), comment="scale%s: p * (group - 2)" % tc_))
-    module.add(VAddU32(dst=vgpr(vO), src0=vgpr(vO), src1=vgpr(vE), comment="scale%s odd tiles: even-tile address + p * (group - 2)" % tc_))
-    module.add(VAddU32(dst=vgpr(vO), src0=vgpr(vO), src1=1, comment="scale%s odd tiles: byte 1 of the same group (p=0), byte 0 of the next (p=1)" % tc_))
+    if int(ti_.localMMATileGrid[0]) == 1:
+      # One tile: a single address, byte-late for a start mid-group.
+      module.add(VAddU32(dst=vgpr(vE), src0=vgpr(vE), src1=vgpr(vSel), comment="scale%s: += p (byte-rotated LR)" % tc_))
+      for attr in ("_scalePermSelVgpr", "_scaleModeSpareVgpr"):
+        writer.vgprPool.checkIn(getattr(ti_, attr))
+        setattr(ti_, attr, None)
+    else:
+      # The selector register (holding p) becomes the odd tiles' address and
+      # the spare its swap.
+      vO = vSel
+      ti_._sharedVgprLROffset.append(vO)
+      ti_._sharedVgprLROffsetSwap.append(ti_._scaleModeSpareVgpr)
+      ti_._scalePermSelVgpr = None
+      ti_._scaleModeSpareVgpr = None
+      # even tiles: base + p (same group, byte p)
+      # odd tiles:  base + (p ? group : 1) = (base + p) + p * (group - 2) + 1
+      module.add(VAddU32(dst=vgpr(vE), src0=vgpr(vE), src1=vgpr(vO), comment="scale%s even tiles: += p (byte-rotated LR)" % tc_))
+      module.add(VMovB32(dst=vgpr(vSwapE), src=hex(groupBytes - 2), comment="scale%s: group bytes - 2" % tc_))
+      module.add(VMulLOU32(dst=vgpr(vO), src0=vgpr(vSwapE), src1=vgpr(vO), comment="scale%s: p * (group - 2)" % tc_))
+      module.add(VAddU32(dst=vgpr(vO), src0=vgpr(vO), src1=vgpr(vE), comment="scale%s odd tiles: even-tile address + p * (group - 2)" % tc_))
+      module.add(VAddU32(dst=vgpr(vO), src0=vgpr(vO), src1=1, comment="scale%s odd tiles: byte 1 of the same group (p=0), byte 0 of the next (p=1)" % tc_))
   elif ti_.scaleMode == "perm":
     # Reads stay at the aligned group base for both parities; only the byte
     # selector of the fix-up depends on p.
