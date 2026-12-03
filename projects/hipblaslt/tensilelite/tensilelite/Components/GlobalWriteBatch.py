@@ -883,9 +883,9 @@ class GlobalWriteBatchWriter:
           modDelta = self._modTileVectorDelta(targetModule, addrCalc, ldsAddrVgpr, dim)
           targetModule.add(self.parentWriter.addLdsLoad(self.kernel["ProblemType"]["ComputeDataType"], dataVec, ldsAddrVgpr, vecOffset, gwvw, comment=comment))
           if modDelta is not None:
-            targetModule.add(VSubU32(dst=vgpr(ldsAddrVgpr), src0=vgpr(ldsAddrVgpr), src1=sgpr(modDelta),
+            targetModule.add(VSubU32(dst=vgpr(ldsAddrVgpr), src0=vgpr(ldsAddrVgpr), src1=sgpr(modDelta[0]),
                                      comment="back to the pair part's vector address"))
-            self._epilogScratchFree(modDelta)
+            self._epilogScratchFree(modDelta[1])
           loadedDataVec[dataVec] = ceil(self.kernel["ProblemType"]["ComputeDataType"].numBytes() * gwvw / 16)
           loadsIssued = ceil(self.kernel["ProblemType"]["ComputeDataType"].numBytes() * gwvw / 16)
           if (self.ss.cfg.gwvw != gwvw) and (not skipLoad):
@@ -5168,8 +5168,10 @@ class GlobalWriteBatchWriter:
     "modtile" ownership the last slot of wave w is tile W*(n-1)+w, which is
     (W-1)*(n-1) - w*(n-2) tiles past pair-part base + slot offset.  Adds that
     (per-wave) distance to the address register and returns the sgpr holding
-    it for the caller to subtract again after the read; None when the element
-    is not a mod tile.
+    it for the caller to subtract again after the read, paired with the scratch
+    to free (the distance itself may sit in the sgpr the store arm holds, see
+    KernelWriterAssembly.modTileDistBegin); None when the element is not a mod
+    tile.
     """
     modM = modTileDim(self.kernel, 0)
     if modM is None or not self.kernel.get("UseSubtileImpl") or not self.ss.optSingleColVgpr:
@@ -5182,6 +5184,11 @@ class GlobalWriteBatchWriter:
     bytesPerTile = matM * self.parentWriter.states.bpeCinternal
     wsLog2 = int(log2(self.kernel["WavefrontSize"]))
     tmpS = self._epilogScratchSgpr(1)
+    sDelta = self.parentWriter.modTileDistScaled(module, self.kernel, 0, self.parentWriter.states.bpeCinternal, tmpS)
+    if sDelta is not None:
+      module.add(VAddU32(dst=vgpr(addrVgpr), src0=vgpr(addrVgpr), src1=sgpr(sDelta),
+                         comment="vector address of the wave's mod tile"))
+      return (sDelta, tmpS)
     module.add(VReadfirstlaneB32(dst=sgpr(tmpS), src=vgpr("Serial"), comment="mod tile: this wave's first Serial"))
     module.add(SLShiftRightB32(dst=sgpr(tmpS), src=sgpr(tmpS), shiftHex=wsLog2, comment="waveId"))
     module.add(SAndB32(dst=sgpr(tmpS), src0=sgpr(tmpS), src1=numWaves - 1, comment="waveId0"))
@@ -5190,7 +5197,7 @@ class GlobalWriteBatchWriter:
                        comment="mod tile: (W-1)*(n-1) - w*(n-2) tiles past the slot offset"))
     module.add(VAddU32(dst=vgpr(addrVgpr), src0=vgpr(addrVgpr), src1=sgpr(tmpS),
                        comment="vector address of the wave's mod tile"))
-    return tmpS
+    return (tmpS, tmpS)
 
   def _emitOrDeferSrdDInc(self, targetModule):
     """Emit the pending SrdD row advance -- unless a staggered store is still deferred.

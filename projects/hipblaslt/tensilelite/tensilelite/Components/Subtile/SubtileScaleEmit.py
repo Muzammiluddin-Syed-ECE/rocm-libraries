@@ -100,6 +100,24 @@ def resetModTileWithdrawn(kernel=None, dims=()):
   """Record the dimensions "modtile" is withdrawn on for the kernel being generated."""
   _modTileWithdrawn[0] = kernel
   _modTileWithdrawn[1] = frozenset(dims)
+
+
+# The store epilogue of a "modtile" kernel needs, per modtile dimension, the
+# distance of a wave's mod tile from its pair part.  Each store arm computes it
+# once into an sgpr it holds to the arm's end (KernelWriterAssembly,
+# modTileDistBegin).  A kernel that does not fit the sgpr budget that way is
+# generated again with the distance recomputed at every use, which holds no
+# register; this records the kernel that form applies to.
+_modTileDistInline = [None]
+
+
+def resetModTileDistInline(kernel=None):
+  """Record the kernel whose mod-tile distance is recomputed at each use (no held sgpr)."""
+  _modTileDistInline[0] = kernel
+
+
+def modTileDistHoistAllowed(kernel) -> bool:
+  return _modTileDistInline[0] is not kernel
 SCALE_PERM_SEL_DELTA = 0x03010301
 
 

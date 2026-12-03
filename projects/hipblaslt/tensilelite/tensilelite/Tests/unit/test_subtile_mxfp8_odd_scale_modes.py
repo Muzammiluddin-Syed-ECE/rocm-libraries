@@ -694,3 +694,101 @@ def test_modtile_single_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     assert "scaleMXSA[modtile]: byte fix-up" in part
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "pertile")
     assert part != _emit(gfx950_iim, assembler, [16, 16, 128, 1, 1, 11, 4, 2, 2], **_DU256)
+
+
+# ---------------------------------------------------------------------------
+# "modtile" store epilogue: the mod tile's per-wave distance
+
+_MOD_SERIAL = "mod tile: this wave's first Serial"
+_MOD_ENTRY = re.compile(r"s_sub_u32 (s\d+), \d+, \1\s*// mod tile distance: .*, in (rows|columns) \(held for this store arm\)")
+_SGPR_WRITE = re.compile(r"^\s*(?:s_(?!cmp|cbranch|branch|bitcmp|setpc|waitcnt|nop|barrier|endpgm)\w+|v_readfirstlane_b32) (s\d+),", re.M)
+
+
+def _store_arms(src):
+    return re.split(r"/\* edge=[01], allocate", src[src.index("Start of post-loop code"):])[1:]
+
+
+@pytest.mark.parametrize("mi,dims", [(_ODD_M5_2W, ["rows"]), (_BOTH_ODD_2W, ["rows", "columns"])])
+def test_modtile_distance_is_computed_once_per_store_arm(_gp_gfx950, gfx950_iim, assembler, monkeypatch, mi, dims):
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    src = _emit(gfx950_iim, assembler, mi)
+    post = src[src.index("Start of post-loop code"):]
+    armsWithEntry = 0
+    for arm in _store_arms(src):
+        entries = [(m.group(1), m.group(2), m.end()) for m in _MOD_ENTRY.finditer(arm)]
+        # nothing outside the entry reads Serial for the distance
+        assert arm.count(_MOD_SERIAL) == len(entries)
+        if not entries:
+            assert "the wave's mod tile" not in arm, "an arm that addresses the mod tile computes its distance"
+            continue
+        armsWithEntry += 1
+        assert sorted(e[1] for e in entries) == sorted(set(e[1] for e in entries)), "once per dimension"
+        assert set(e[1] for e in entries) <= set(dims)
+        assert len({e[0] for e in entries}) == len(entries), "one sgpr per dimension"
+        for reg, _, end in entries:
+            uses = [m.end() for m in re.finditer(r"[ ,]%s\b[^\n]*// [^\n]*mod tile" % reg, arm[end:])]
+            assert uses, "an entry is only emitted for an arm that uses it"
+            # the register is held: nothing writes it between its entry and its last use
+            held = arm[end:end + uses[-1]]
+            assert reg not in [m.group(1) for m in _SGPR_WRITE.finditer(held)], reg
+    assert armsWithEntry >= 2, "edge and non-edge arms"
+    assert post.count(_MOD_SERIAL) == len(_MOD_ENTRY.findall(post))
+    # the uses scale the held distance instead of recomputing it
+    assert "mod tile distance * 4" in post                       # bias / ScaleAlphaVec / D addresses
+    assert not re.search(r"// mod tile: \(W-1\)\*\(n-1\) - w\*\(n-2\) tiles past", post)
+
+
+def test_modtile_distance_is_recomputed_when_the_sgpr_budget_is_exceeded(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    """A kernel whose store arms cannot spare the sgpr keeps the form that holds none."""
+    import tensilelite.KernelWriterAssembly as KWA
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    hoisted = _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
+    with monkeypatch.context() as m:
+        m.setattr(KWA, "modTileDistHoistAllowed", lambda kernel: False)
+        inline = _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
+    assert "held for this store arm" not in inline
+    assert inline.count(_MOD_SERIAL) > hoisted.count(_MOD_SERIAL) > 0
+    assert len(inline.splitlines()) > len(hoisted.splitlines())
+
+    # Every sgpr up to the cap is in use when a store arm asks for the distance
+    # register: holding it grows the pool past MaxSgpr.
+    real = KWA.KernelWriterAssembly.modTileDistBegin
+    passes = []
+    def tight(self, kernel, module):
+        if not KWA.modTileDistHoistAllowed(kernel):
+            passes.append("inline")
+            return real(self, kernel, module)
+        passes.append("held")
+        cap = self.states.regCaps["MaxSgpr"]
+        fill = []
+        while self.sgprPool.size() < cap or self.sgprPool.available() > 0:
+            fill.append(self.sgprPool.checkOut(1, "fill", preventOverflow=False))
+        try:
+            real(self, kernel, module)
+        finally:
+            for f in fill:
+                self.sgprPool.checkIn(f)
+        assert self.sgprPool.size() > cap
+    monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistBegin", tight)
+    src = _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
+    assert src == inline, "generated again without the held register"
+    assert "held" in passes and passes[-1] == "inline" and "held" not in passes[passes.index("inline"):]
+    assert SSE._modTileDistInline[0] is None, "the fallback is per kernel"
+    # and the same kernel keeps the hoist when the pool has room
+    monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistBegin", real)
+    assert _emit(gfx950_iim, assembler, _BOTH_ODD_2W) == hoisted
+
+
+def test_modtile_distance_hold_does_not_touch_the_other_modes(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    import tensilelite.KernelWriterAssembly as KWA
+    for mode in (None, "perm", "bodies"):
+        if mode is None:
+            monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV, raising=False)
+        else:
+            monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, mode)
+        src = _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
+        assert "mod tile" not in src
+        with monkeypatch.context() as m:
+            m.setattr(KWA, "modTileDistHoistAllowed", lambda kernel: False)
+            assert _emit(gfx950_iim, assembler, _BOTH_ODD_2W) == src
+
