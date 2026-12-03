@@ -668,14 +668,20 @@ def test_modtile_structure(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
 
 def test_modtile_falls_back_where_it_does_not_apply(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV, raising=False)
-    part = [16, 16, 128, 1, 1, 11, 4, 2, 2]      # MT352x128 at DepthU 256: M partitioned
-    refs = {"1w": _emit(gfx950_iim, assembler, _ODD_M5_1W),
-            "part": _emit(gfx950_iim, assembler, part, **_DU256)}
+    ref1w = _emit(gfx950_iim, assembler, _ODD_M5_1W)
+    refDu256 = _emit(gfx950_iim, assembler, _ODD_M7_2W, **_DU256)
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
-    assert _emit(gfx950_iim, assembler, _ODD_M5_1W) == refs["1w"], "one wave in the odd dimension: per-tile reads"
-    # the schedule reads the M scales in pieces: the mode is withdrawn and the kernel generated again
-    assert _emit(gfx950_iim, assembler, part, **_DU256) == refs["part"], "partitioned single-period: per-tile reads"
-    assert SSE._modTileWithdrawn[0] is None
+    assert _emit(gfx950_iim, assembler, _ODD_M5_1W) == ref1w, "one wave in the odd dimension: per-tile reads"
+    # A schedule that cannot serve the mode: it is withdrawn and the kernel generated again.
+    import tensilelite.Components.Subtile.Kernel as SK
+    real = SK.finalizeOddScaleMode
+    calls = []
+    def refuse(writer, kernel, ti_, supported):
+        calls.append(ti_.scaleMode)
+        return real(writer, kernel, ti_, supported and ti_.scaleMode != "modtile")
+    monkeypatch.setattr(SK, "finalizeOddScaleMode", refuse)
+    assert _emit(gfx950_iim, assembler, _ODD_M7_2W, **_DU256) == refDu256, "withdrawn: per-tile reads"
+    assert "modtile" in calls and SSE._modTileWithdrawn[0] is None
 
 
 def test_modtile_single_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
@@ -683,3 +689,8 @@ def test_modtile_single_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     src = _emit(gfx950_iim, assembler, _ODD_M7_2W, **_DU256)
     assert "scaleMXSA[modtile]: byte fix-up" in src
     assert "not supported for this schedule" not in src
+    # M partitioned (MT352x128): the cut is at an even tile and only the piece with the mod tile is fixed up
+    part = _emit(gfx950_iim, assembler, [16, 16, 128, 1, 1, 11, 4, 2, 2], **_DU256)
+    assert "scaleMXSA[modtile]: byte fix-up" in part
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "pertile")
+    assert part != _emit(gfx950_iim, assembler, [16, 16, 128, 1, 1, 11, 4, 2, 2], **_DU256)

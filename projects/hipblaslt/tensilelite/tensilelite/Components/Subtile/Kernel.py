@@ -122,7 +122,7 @@ from .SubtileLREmit import (
     emitSingleDsRead, emitSubtileDsRead, setExecMask,
 )
 from .SubtileScaleEmit import (
-    emitScaleGRLoad, emitScaleLRLoad,
+    emitScaleGRLoad, emitScaleLRLoad, OddScaleModeWithdrawn,
     emitScaleGRPtrUpdate, emitScaleGRLDSSwap, emitScaleLRLDSSwap,
     graTileAssignmentScaleSwizzled, lraTileAssignmentScaleSwizzled,
     globalReadDoScaleSubtile, localReadDoScaleSubtile,
@@ -1590,6 +1590,20 @@ def mainLoop(writer, kernel):
   scaleModeOf = {t: ti.scaleMode for t, ti in (('SA', scaleTiA), ('SB', scaleTiB))
                  if ti is not None and ti.perTileScale and not ti.scaleModeFinal}
   scalePermRequested = tuple(t for t in ('SA', 'SB') if scaleModeOf.get(t) in GROUP_READ_SCALE_MODES)
+  # "modtile": a partition boundary must not split a tile pair (the mod tile
+  # is the last, unpaired slot), so only even partition sizes are tried.
+  # The dual-period schedule reads the scales of a dimension as one event
+  # whatever the partitioning, so it keeps its forced split.  Otherwise the
+  # partitioned dimension is cut in two at an even tile, largest first.
+  modPartDim = None
+  if forcedPartition is None and len(candidates) > 1:
+    for t_, idx_, full_ in (('SA', 0, M), ('SB', 1, N)):
+      if scaleModeOf.get(t_) == "modtile" and any(c[idx_] != full_ for c in candidates):
+        modPartDim = idx_
+        other_ = candidates[0][1 - idx_]
+        sizes_ = [full_] + [s_ for s_ in range(full_ - 1, 0, -1) if s_ % 2 == 0 and 2 * s_ >= full_]
+        candidates = [((s_, other_) if idx_ == 0 else (other_, s_)) for s_ in sizes_]
+  fits = False
   for partSizeM, partSizeN in candidates:
     scalePermTensors = scalePermRequested
     while True:
@@ -1639,7 +1653,11 @@ def mainLoop(writer, kernel):
 
     numVgpr = scheduler.getNumVgpr(tiA, tiB, scaleTiA, scaleTiB)
     if vgprUsed + numVgpr <= vgprBudget:
+        fits = True
         break
+  if modPartDim is not None and not fits:
+    # no even two-way split fits the registers: per-tile reads and the usual candidates
+    raise OddScaleModeWithdrawn(modPartDim)
   for t, ti in (('SA', scaleTiA), ('SB', scaleTiB)):
     if ti is not None:
       finalizeOddScaleMode(writer, kernel, ti, supported=(t in scheduler.config.scaleGroupReadTensors))

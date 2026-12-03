@@ -3901,6 +3901,17 @@ class LogicalScheduler:
             covered = set()
             for lr in lrs:
                 covered.update(lr.tiles.tileId_list)
+            isMod = tensor in cfg.scaleModTensors
+            if isMod and covered != set(range(numTiles[tensor])):
+                # "modtile" pairs need no fix-up and never cross a partition
+                # (even partition sizes); only the event that reads the mod
+                # tile gets the op.
+                if any(t % 2 and t - 1 not in covered for t in covered):
+                    self.scalePermUnsupported.add(tensor)
+                    continue
+                if numTiles[tensor] - 1 not in covered:
+                    continue
+                covered = set(range(numTiles[tensor]))
             if covered != set(range(numTiles[tensor])) or mt not in (0, 1) \
                     or (cfg.dualPeriodScale and mt != 0):
                 self.scalePermUnsupported.add(tensor)
@@ -3927,10 +3938,10 @@ class LogicalScheduler:
                 regs = {}
                 for lr in lrs:
                     regs.update(lr.vgpr_tile_map[(ui - mt) % numUnroll])
-                ids = [regs[t] for t in range(0, numTiles[tensor], 2)]
+                ids = [regs[t] for t in range(0, numTiles[tensor], 2) if t in regs]
                 # The consumer must read the registers the event wrote.
                 consumerMap = self._partitions[first[0]][first[1]].mfma.vgpr_tile_maps[tensor][ui]
-                if any(consumerMap.get(t, regs[t]) != regs[t] for t in range(0, numTiles[tensor], 2)):
+                if any(consumerMap.get(t, regs[t]) != regs[t] for t in range(0, numTiles[tensor], 2) if t in regs):
                     self.scalePermUnsupported.add(tensor)
                 idsPerUnroll.append(ids)
             if tensor in cfg.scaleModTensors:

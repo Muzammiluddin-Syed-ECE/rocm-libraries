@@ -672,7 +672,8 @@ def _grComputeOffset_legacy(module, writer, tileInfo, colId, rowId, output):
 def _grModTile(writer, tileInfo):
   """(waves, tiles per wave) when this data tensor's dimension uses the "modtile" ownership, else None."""
   from .SubtileScaleEmit import modTileDim
-  return modTileDim(writer.states.kernel, 0 if tileInfo.tc == 'A' else 1)
+  kernel = getattr(writer.states, "kernel", None)
+  return modTileDim(kernel, 0 if tileInfo.tc == 'A' else 1) if kernel is not None else None
 
 
 def _grComputeSubtileOffsets_legacy(writer, module, tileInfo):
