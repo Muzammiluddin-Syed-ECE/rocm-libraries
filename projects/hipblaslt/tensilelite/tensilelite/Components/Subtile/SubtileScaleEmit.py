@@ -63,8 +63,9 @@ from ...Common import isMxf4SubtilePath
 #            w own the second half of the shared group).  The ownership is
 #            realised in the global read (which rows a strip fetches), in the
 #            store addresses and in the edge guards; the LDS layout, the data
-#            local reads and the schedule are unchanged.  Dual-period kernels
-#            with a bf16 destination only.
+#            local reads and the schedule are unchanged.  Kernels with a
+#            bf16 destination only; a schedule that reads the dimension's
+#            scales in pieces gets "pertile" instead.
 #
 # The mode is generator-internal and selected by TENSILE_ODD_SCALE_MODE
 # ("pertile" when unset); one value for both dimensions, or "<A>,<B>".
@@ -82,6 +83,23 @@ GROUP_READ_SCALE_MODES = ("perm", "bodies", "modtile")
 ODD_SCALE_MODE_ENV = "TENSILE_ODD_SCALE_MODE"
 ODD_SCALE_ONE_TILE_MODE_ENV = "TENSILE_ODD_SCALE_ONE_TILE_MODE"
 SCALE_PERM_SEL_IDENTITY = 0x03020100
+
+
+class OddScaleModeWithdrawn(Exception):
+  """The schedule cannot serve "modtile" on dimension `dim`; generate the kernel again without it."""
+  def __init__(self, dim: int):
+    super().__init__("modtile withdrawn on dimension %d" % dim)
+    self.dim = dim
+
+
+# (kernel being generated, dimensions "modtile" was withdrawn on)
+_modTileWithdrawn = [None, frozenset()]
+
+
+def resetModTileWithdrawn(kernel=None, dims=()):
+  """Record the dimensions "modtile" is withdrawn on for the kernel being generated."""
+  _modTileWithdrawn[0] = kernel
+  _modTileWithdrawn[1] = frozenset(dims)
 SCALE_PERM_SEL_DELTA = 0x03010301
 
 
@@ -116,14 +134,16 @@ def requestedOddScaleMode(kernel, dim: int) -> str:
     return "pertile"      # the per-NLL prefetch injection is not duplicated per body
   if mode == "modtile":
     # Needs several waves in the dimension (the mod tiles are what the waves
-    # share), the dual-period schedule (its scale reads always come as one
-    # event, so the mode never has to be withdrawn after the global-read
-    # setup is emitted) and the bf16 store, whose last odd tile already goes
-    # through the single-tile path.
+    # share) and the bf16 store, whose last odd tile already goes through
+    # the single-tile path.  A schedule that cannot serve the mode is only
+    # known after the global-read setup is emitted; the kernel is then
+    # generated again with the dimension withdrawn (OddScaleModeWithdrawn).
     pt = kernel["ProblemType"]
-    if int(kernel["MIWaveGroup"][dim]) < 2 or waveTiles < 3 or not kernel.get("_DualPeriodMXFP8") \
+    if int(kernel["MIWaveGroup"][dim]) < 2 or waveTiles < 3 \
         or not pt["DestDataType"].isBFloat16() or kernel.get("PrefetchAcrossPersistent"):
       return "pertile"
+    if _modTileWithdrawn[0] is kernel and dim in _modTileWithdrawn[1]:
+      return "pertile"    # the schedule reads this dimension's scales in pieces
   return mode
 
 
@@ -560,8 +580,8 @@ def finalizeOddScaleMode(writer, kernel, ti_, supported: bool):
     module.add(VMovB32(dst=vgpr(vSel), src=sgpr(sPar), comment="scale%s: p (workgroup starts mid-group)" % tc_))
   groupBytes = int(ti_.lrSubtileSize) * int(ti_.lrLocalSubtileGrid[1])
   if not supported and ti_.scaleMode == "modtile":
-    raise RuntimeError("scale%s: the schedule cannot serve the modtile scheme and its global-read "
-                       "setup is already emitted" % tc_)
+    # The global read already follows the modtile ownership.
+    raise OddScaleModeWithdrawn(0 if tc_ == "MXSA" else 1)
   if not supported:
     assert ti_.scaleMode in GROUP_READ_SCALE_MODES and ti_._scaleModeSpareVgpr is not None, \
         "scale%s: no fallback registers for mode %s" % (tc_, ti_.scaleMode)

@@ -617,7 +617,17 @@ def test_modtile_mode_selection(monkeypatch):
     assert SSE.modTileDim(k((5, 4), (2, 2)), 0) == (2, 5) and SSE.modTileDim(k((5, 4), (2, 2)), 1) is None
     assert SSE.requestedOddScaleMode(k((5, 5), (1, 4)), 0) == "pertile"      # one wave in M
     assert SSE.requestedOddScaleMode(k((5, 5), (1, 4)), 1) == "modtile"
-    assert SSE.requestedOddScaleMode(k((5, 4), (2, 2), dual=False), 0) == "pertile"
+    assert SSE.requestedOddScaleMode(k((5, 4), (2, 2), dual=False), 0) == "modtile"
+    # a schedule that cannot serve the mode withdraws it, for that kernel and dimension only
+    kw = k((5, 5), (2, 2), dual=False)
+    try:
+        SSE.resetModTileWithdrawn(kw, {0})
+        assert SSE.requestedOddScaleMode(kw, 0) == "pertile" and SSE.modTileDim(kw, 0) is None
+        assert SSE.requestedOddScaleMode(kw, 1) == "modtile"
+        assert SSE.requestedOddScaleMode(k((5, 5), (2, 2), dual=False), 0) == "modtile"
+    finally:
+        SSE.resetModTileWithdrawn()
+    assert SSE.requestedOddScaleMode(kw, 0) == "modtile"
     assert SSE.requestedOddScaleMode(k((5, 4), (2, 2), dest="s"), 0) == "pertile"
     assert SSE.requestedOddScaleMode(k((1, 4), (2, 2)), 0) == "pertile"      # one-tile dimension: its own switch
     monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV)
@@ -658,8 +668,18 @@ def test_modtile_structure(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
 
 def test_modtile_falls_back_where_it_does_not_apply(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV, raising=False)
+    part = [16, 16, 128, 1, 1, 11, 4, 2, 2]      # MT352x128 at DepthU 256: M partitioned
     refs = {"1w": _emit(gfx950_iim, assembler, _ODD_M5_1W),
-            "du256": _emit(gfx950_iim, assembler, _ODD_M7_2W, **_DU256)}
+            "part": _emit(gfx950_iim, assembler, part, **_DU256)}
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
     assert _emit(gfx950_iim, assembler, _ODD_M5_1W) == refs["1w"], "one wave in the odd dimension: per-tile reads"
-    assert _emit(gfx950_iim, assembler, _ODD_M7_2W, **_DU256) == refs["du256"], "single-period: per-tile reads"
+    # the schedule reads the M scales in pieces: the mode is withdrawn and the kernel generated again
+    assert _emit(gfx950_iim, assembler, part, **_DU256) == refs["part"], "partitioned single-period: per-tile reads"
+    assert SSE._modTileWithdrawn[0] is None
+
+
+def test_modtile_single_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    src = _emit(gfx950_iim, assembler, _ODD_M7_2W, **_DU256)
+    assert "scaleMXSA[modtile]: byte fix-up" in src
+    assert "not supported for this schedule" not in src

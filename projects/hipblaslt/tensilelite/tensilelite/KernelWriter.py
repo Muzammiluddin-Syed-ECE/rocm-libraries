@@ -13097,7 +13097,30 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     if not kernel["UseSubtileImpl"]:
       (error, kb) = self.kernelBody(kernel, tensorParametersA, tensorParametersB)
     else:
-      (error, kb) = self.kernelBodySubtile(kernel, tensorParametersA, tensorParametersB)
+      # "modtile" ownership of an odd MIWaveTile dimension has to be decided
+      # before the schedule is known; a schedule that cannot serve it raises
+      # and the kernel is generated again with that dimension per-tile.
+      from .Components.Subtile.SubtileScaleEmit import OddScaleModeWithdrawn, resetModTileWithdrawn
+      withdrawn = set()
+      resetModTileWithdrawn()
+      try:
+        while True:
+          try:
+            (error, kb) = self.kernelBodySubtile(kernel, tensorParametersA, tensorParametersB)
+            break
+          except OddScaleModeWithdrawn as ex:
+            assert ex.dim not in withdrawn
+            withdrawn.add(ex.dim)
+            resetModTileWithdrawn(kernel, withdrawn)
+            tensorParametersA.clear()
+            tensorParametersB.clear()
+            self._initKernel(kernel, tensorParametersA, tensorParametersB)
+            self._registerKernelArgs(kernel)
+            kernel["CustomKernel"]["args"] = self.kernelArgDefs
+            self.stringIdx = 0
+        kb = str(kb)
+      finally:
+        resetModTileWithdrawn()
 
     kb = str(kb)
     if self.states.archCaps["HasVALUReadSGPRHazard"]:
