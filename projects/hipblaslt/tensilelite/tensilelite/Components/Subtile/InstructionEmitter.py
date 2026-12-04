@@ -340,6 +340,24 @@ class InstructionEmitter:
                     src=vgpr(srcReg),
                     ds=DSModifiers(offset=dsOffset),
                     comment=f"scale{tc}[{what},K={placement.tiles.subIterK_start}]: load 4B from LDS"))
+            # "perm" on a dimension read in pieces: a piece that ends inside
+            # the dimension also fetches the dword of the group behind it, into
+            # the register of its last (odd) tile (LogicalScheduler.
+            # _attach_scale_fix_ops; the ScaleFixOp takes it from there).
+            pieceEnd = placement.tiles.tileId_end
+            if pieceEnd in getattr(self.config, 'scalePermCutEnds', {}).get(tensor, ()) \
+                    and placement.tiles.tileId_start < pieceEnd:
+                kGroupIdx = k_start // ti.lrSubtileShape[1]
+                numKGroups = ti.lrLocalSubtileGrid[1]
+                nextGroupIdx = pieceEnd // SCALE_SUBTILES_PER_GROUP
+                dsOffset = int(ti.lrSubtileSize) * (nextGroupIdx * numKGroups + kGroupIdx)
+                vdst = next(iter(vgprTilesScale[tile_map[pieceEnd - 1]]))
+                module.add(DSLoadB32(
+                    dst=vgpr(vdst),
+                    src=vgpr(ti.sharedVgprLROffset[0]),
+                    ds=DSModifiers(offset=dsOffset),
+                    comment=f"scale{tc}[group{nextGroupIdx},K={placement.tiles.subIterK_start}]: "
+                            f"load 4B from LDS (the group behind this piece, for a start mid-group)"))
         return list(module.flatitems())
 
     def emit_scale_fix(self, source, unroll_iter=0):
@@ -362,7 +380,10 @@ class InstructionEmitter:
             ti = self.tileInfoMap[tensor]
             tiles = self.vgprTilesSA if tensor == 'SA' else self.vgprTilesSB
             regs = [next(iter(tiles[i])) for i in perUnroll[unroll_iter % len(perUnroll)]]
-            for i, r in enumerate(regs):
+            # srcOnly: the last register holds the dword of the group behind a
+            # partition piece; it feeds the piece's last pair and is not fixed.
+            numFix = len(regs) - 1 if getattr(source, 'srcOnly', {}).get(tensor) else len(regs)
+            for i, r in enumerate(regs[:numFix]):
                 nxt = regs[i + 1] if i + 1 < len(regs) else r
                 module.add(VPermB32(
                     dst=vgpr(r), src0=vgpr(nxt), src1=vgpr(r), src2=vgpr(ti._scalePermSelVgpr),

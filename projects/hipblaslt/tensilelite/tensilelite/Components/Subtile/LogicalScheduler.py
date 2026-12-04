@@ -337,6 +337,10 @@ class SchedulerConfig:
     # wave's mod tile, has a start parity.  Its group dword is read through
     # the second address register and gets a one-register ScaleFixOp.
     scaleModTensors: tuple = ()
+    # "perm" on a dimension the schedule reads in pieces (cut at even tiles):
+    # {tensor: ends of the pieces that also read the dword of the group behind
+    # them}.  Filled by LogicalScheduler._attach_scale_fix_ops.
+    scalePermCutEnds: dict = field(default_factory=dict)
 
     # Resolve a partition spec into per-partition sizes along one dimension.
     # spec is either:
@@ -851,6 +855,10 @@ class ScaleFixOp(BaseOp):
     tile order (tiles 0, 2, 4, ...), for the unroll iteration of the consumer.
     """
     regIds: Dict[str, List[List[int]]] = field(default_factory=dict)
+    # Tensors whose last listed register is only read: it holds the dword of
+    # the group behind a partition piece (see _attach_scale_fix_ops) and feeds
+    # the fix-up of the piece's last pair register.
+    srcOnly: Dict[str, bool] = field(default_factory=dict)
 
     def __post_init__(self):
         self.kind = 'scale_fix'
@@ -3877,6 +3885,7 @@ class LogicalScheduler:
                 if slot.mfma:
                     slot.mfma.preOps = [op for op in slot.mfma.preOps
                                         if not isinstance(op, ScaleFixOp)]
+        cfg.scalePermCutEnds = {}
         if not cfg.scaleGroupReadTensors:
             return
         numTiles = {'SA': cfg.numMFMATilesM, 'SB': cfg.numMFMATilesN}
@@ -3895,6 +3904,8 @@ class LogicalScheduler:
                         events.setdefault(key, []).append(lr)
 
         fixes = {}   # (pi, slot index) -> {tensor: [ids per unroll]}
+        fixSrcOnly = {}   # (pi, slot index) -> {tensor: True} (see ScaleFixOp.srcOnly)
+        cutEnds = {}
         seenTensors = set()
         for (tensor, epi, eslot, mt, k0, k1), lrs in events.items():
             seenTensors.add(tensor)
@@ -3912,10 +3923,28 @@ class LogicalScheduler:
                 if numTiles[tensor] - 1 not in covered:
                     continue
                 covered = set(range(numTiles[tensor]))
+            # "perm" on a dimension read in pieces: a piece is a run of tiles
+            # that starts at an even tile.  The last piece (odd, it ends the
+            # dimension) is fixed up like a whole dimension.  Every other
+            # piece ends at an even tile, and for a wave that starts mid-group
+            # its last tile sits in the dword of the group behind the piece:
+            # the piece's reads fetch that dword as well, into the register of
+            # its last (odd) tile, which the pair reads leave idle, and the
+            # fix-up of the last pair register takes it from there.
+            pieceEnd = None
+            if tensor in cfg.scalePermTensors and covered != set(range(numTiles[tensor])):
+                lo, hi = min(covered), max(covered) + 1
+                if covered != set(range(lo, hi)) or lo % 2 \
+                        or (hi < numTiles[tensor] and (hi % 2 or hi - lo < 2)):
+                    self.scalePermUnsupported.add(tensor)
+                    continue
+                pieceEnd = hi
+                covered = set(range(numTiles[tensor]))
             if covered != set(range(numTiles[tensor])) or mt not in (0, 1) \
                     or (cfg.dualPeriodScale and mt != 0):
                 self.scalePermUnsupported.add(tensor)
                 continue
+            srcOnly = pieceEnd is not None and pieceEnd < numTiles[tensor]
             consumers = []
             for pi, slots in enumerate(self._partitions):
                 for si, slot in enumerate(slots):
@@ -3939,6 +3968,11 @@ class LogicalScheduler:
                 for lr in lrs:
                     regs.update(lr.vgpr_tile_map[(ui - mt) % numUnroll])
                 ids = [regs[t] for t in range(0, numTiles[tensor], 2) if t in regs]
+                if srcOnly:
+                    if pieceEnd - 1 not in regs:
+                        self.scalePermUnsupported.add(tensor)
+                    else:
+                        ids = ids + [regs[pieceEnd - 1]]
                 # The consumer must read the registers the event wrote.
                 consumerMap = self._partitions[first[0]][first[1]].mfma.vgpr_tile_maps[tensor][ui]
                 if any(consumerMap.get(t, regs[t]) != regs[t] for t in range(0, numTiles[tensor], 2) if t in regs):
@@ -3958,16 +3992,20 @@ class LogicalScheduler:
                 self.scalePermUnsupported.add(tensor)
                 continue
             dst[tensor] = idsPerUnroll
+            if srcOnly:
+                fixSrcOnly.setdefault(first, {})[tensor] = True
+                cutEnds.setdefault(tensor, set()).add(pieceEnd)
         for tensor in cfg.scaleGroupReadTensors:
             if tensor not in seenTensors:
                 self.scalePermUnsupported.add(tensor)
         if self.scalePermUnsupported:
             return
+        cfg.scalePermCutEnds = {t: frozenset(v) for t, v in cutEnds.items()}
         for (pi, si), regIds in fixes.items():
             mfma = self._partitions[pi][si].mfma
             if not any(isinstance(op, WaitLROp) for op in mfma.preOps):
                 mfma.preOps.append(WaitLROp())
-            mfma.preOps.append(ScaleFixOp(regIds=regIds))
+            mfma.preOps.append(ScaleFixOp(regIds=regIds, srcOnly=fixSrcOnly.get((pi, si), {})))
 
     def build(self, *, stop_after: Optional[Pass] = None) -> Union[
             LogicalSchedule, AnnotatedSchedule, AugmentedSchedule, EmittedSchedule]:

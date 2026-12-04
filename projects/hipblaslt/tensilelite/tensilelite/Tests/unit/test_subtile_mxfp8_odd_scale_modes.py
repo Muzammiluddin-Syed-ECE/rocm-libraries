@@ -364,9 +364,120 @@ def test_perm_single_period_fixes_at_the_first_consumer(_gp_gfx950, gfx950_iim, 
     assert _check_region(regions["TAILLOOP"], "MXSA", 7)[0] == 1
 
 
-def test_perm_falls_back_when_the_odd_dimension_is_partitioned(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+_PIECE_READ = re.compile(r"ds_read_b32 (v\d+), (v\d+) offset:(\d+)\s*// scale(MXS[AB])\[group(\d+),K=\d+\]: load 4B from LDS"
+                         r"( \(the group behind this piece)?")
+
+
+def _piece_events(text, tc):
+    """Scale read events of tc in emission order: [(pair registers, register of the group behind the piece or None)].
+
+    The reads of one event come in ascending group order (other instructions may sit between them); a read of the
+    group behind a piece ends its event.
+    """
+    events, cur, lastGroup = [], None, -1
+    for line in text.splitlines():
+        m = _PIECE_READ.search(line)
+        if m and m.group(4) == tc:
+            group = int(m.group(5))
+            if cur is None or group <= lastGroup:
+                cur = [[], None]
+                events.append(cur)
+            lastGroup = group
+            if m.group(6):
+                cur[1] = m.group(1)
+                cur = None
+            else:
+                cur[0].append(m.group(1))
+        elif "v_perm_b32" in line and "scale" + tc in line:
+            cur = None
+    return [(tuple(regs), behind) for regs, behind in events]
+
+
+@pytest.mark.parametrize("mi,tc,numTiles", [
+    (_ODD_M13, "MXSA", 13),                                   # MT208x256, one wave in M
+    ([16, 16, 128, 1, 1, 11, 4, 1, 2], "MXSA", 11),           # MT176x128, one wave in M
+    ([16, 16, 128, 1, 1, 4, 11, 2, 1], "MXSB", 11),           # MT128x176, one wave in N
+    ([16, 16, 128, 1, 1, 11, 4, 2, 2], "MXSA", 11),           # MT352x128, two waves in M (per-wave parity)
+])
+def test_perm_on_a_partitioned_dimension_single_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch, mi, tc, numTiles):
+    """The dimension is cut at an even tile; the first piece also reads the dword of the group behind it."""
+    e = lambda mode: _emit_with(monkeypatch, gfx950_iim, assembler, mi, mode, None, **_DU256)
+    src = e("perm")
+    assert "not supported for this schedule" not in src
+    assert {w for w, _, _ in _scale_reads(src, tc)} == {"group"}
+    regions = _regions(src)
+    loops = {n: t for n, t in regions.items() if n != "TAILLOOP"}
+    sizes = set()
+    for name, text in loops.items():
+        fixes = {dst: (src0, src1) for _, dst, src0, src1, _sel in _fixups(text, tc)}
+        for regs, behind in _piece_events(text, tc):
+            if behind is not None:
+                # a piece that ends inside the dimension: its pair dwords and the dword of the next group,
+                # which is only read (never a fix-up's destination)
+                assert behind not in regs and behind not in fixes
+                chain = list(regs) + [behind]
+                sizes.add(("first", 2 * len(regs)))
+            else:
+                # the last piece: the usual chain, the last register with itself
+                chain = list(regs) + [regs[-1]]
+                sizes.add(("last", 2 * len(regs) - 1))
+            for j, r in enumerate(regs):
+                # (a piece read at the end of a body is fixed at the top of the next one, in another region)
+                if r in fixes:
+                    assert fixes[r] == (chain[j + 1], r), (name, regs, behind)
+    # one cut, at an even tile, the same in every loop body
+    assert len(sizes) == 2 and sum(n for _, n in sizes) == numTiles, sizes
+    first = dict(sizes)["first"]
+    assert first % 2 == 0 and first >= 2
+    # in the loop each piece is fixed once per read: a first piece by first/2 fix-ups, a last one by (last+1)/2
+    body = regions["MAINLOOP_C0"]
+    events = _piece_events(body, tc)
+    assert len(_fixups(body, tc)) == sum(len(regs) for regs, _ in events)
+    assert sum(behind is not None for _, behind in events) == sum(behind is None for _, behind in events) >= 1
+    # the tail reads the whole dimension per K step and fixes it as one chain over all pair registers
+    assert len(_fixups(regions["TAILLOOP"], tc)) % ((numTiles + 1) // 2) == 0 and _fixups(regions["TAILLOOP"], tc)
+    # per-tile reads cut the dimension elsewhere: a different kernel
+    assert e(None) != src
+
+
+@pytest.mark.parametrize("numTiles", [3, 5, 7, 9, 11, 13, 15])
+@pytest.mark.parametrize("parity", [0, 1])
+def test_perm_piece_model(numTiles, parity):
+    """Every cut at an even tile: pieces fixed separately give the even operand rule for the whole dimension.
+
+    Registers are per tile (the pair dword in the even tile's); a piece that ends inside the dimension reads the
+    next group's dword into its last (odd) tile's register and the last pair takes its second tile from there.
+    """
+    sel = SSE.scalePermSelector(parity)
+    dword = lambda g: _group_dword(lambda t, ph: _scale(t - parity, ph) if 0 <= t - parity < numTiles else 0xEE, g)
+    for cut in range(2, numTiles, 2):
+        for cuts in ([cut], list(range(cut, numTiles, cut))):
+            bounds = [0] + cuts + [numTiles]
+            reg = {}
+            for lo, hi in zip(bounds, bounds[1:]):
+                pair = list(range(lo, hi, 2))
+                for t in pair:
+                    reg[t] = dword(t // 2)
+                if hi < numTiles:
+                    reg[hi - 1] = dword(hi // 2)
+                chain = pair + ([hi - 1] if hi < numTiles else [pair[-1]])
+                for j, t in enumerate(pair):
+                    reg[t] = _perm_b32(reg[chain[j + 1]], reg[t], sel)
+            for t in range(numTiles):
+                for phase in (0, 1):
+                    assert reg[t - t % 2].to_bytes(4, "little")[t % 2 + 2 * phase] == _scale(t, phase), (cuts, t, phase)
+
+
+def test_perm_falls_back_when_the_schedule_cannot_serve_it(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    """A schedule that reports the dimension as unsupported gets per-tile reads (no kernel in the pool needs it)."""
     monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV, raising=False)
     ref = _emit(gfx950_iim, assembler, _ODD_M13, **_DU256)
+    import tensilelite.Components.Subtile.LogicalScheduler as LS
+    real = LS.LogicalScheduler._attach_scale_fix_ops
+    def refuse(self):
+        real(self)
+        self.scalePermUnsupported.update(self.config.scalePermTensors)
+    monkeypatch.setattr(LS.LogicalScheduler, "_attach_scale_fix_ops", refuse)
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "perm")
     src = _emit(gfx950_iim, assembler, _ODD_M13, **_DU256)
     assert "v_perm_b32" not in src
@@ -376,6 +487,9 @@ def test_perm_falls_back_when_the_odd_dimension_is_partitioned(_gp_gfx950, gfx95
     # same per-tile reads as the default kernel
     count = lambda s: len(re.findall(r"// scaleMXSA\[tile\d+,", s))
     assert count(src) == count(ref)
+    # and "modtile" on a single-wave dimension ends there too: modtile -> perm -> per-tile reads
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    assert _emit(gfx950_iim, assembler, _ODD_M13, **_DU256) == src
 
 
 # ---------------------------------------------------------------------------
@@ -792,12 +906,11 @@ def test_withdrawn_modtile_continues_with_perm(_gp_gfx950, gfx950_iim, assembler
     assert e(_ODD_M7_2W, "modtile", **_DU256) == refPerm, "withdrawn: the perm kernel"
     assert calls == ["modtile", "perm"] and SSE._modTileWithdrawn[0] is None
     monkeypatch.setattr(SK, "finalizeOddScaleMode", real)
-    # "perm" keeps its own fallback: a dimension it cannot serve either (single wave, partitioned
-    # single-period schedule) ends with per-tile reads
+    # a single-wave dimension the single-period schedule reads in pieces: "perm", with the dimension cut at an even tile
     part = [16, 16, 128, 1, 1, 11, 4, 1, 2]
     src = e(part, "modtile", **_DU256)
     assert src == e(part, "perm", **_DU256)
-    assert "odd scale mode perm not supported for this schedule" in src and "v_perm_b32" not in src
+    assert "not supported for this schedule" not in src and _fixups(src, "MXSA")
 
 
 def _problem_type(dest):
