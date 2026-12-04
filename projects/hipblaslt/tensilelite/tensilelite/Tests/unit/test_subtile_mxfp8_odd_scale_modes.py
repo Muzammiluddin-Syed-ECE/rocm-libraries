@@ -842,6 +842,20 @@ def test_modtile_single_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     assert part != _emit(gfx950_iim, assembler, [16, 16, 128, 1, 1, 11, 4, 2, 2], **_DU256)
 
 
+@pytest.mark.parametrize("mi,tc", [([16, 16, 128, 1, 1, 13, 5, 2, 2], "MXSA"), ([16, 16, 128, 1, 1, 5, 13, 2, 2], "MXSB")])
+def test_modtile_single_period_cut_below_half(_gp_gfx950, gfx950_iim, assembler, monkeypatch, mi, tc):
+    """13 tiles next to 5 (65 per wave): no cut with the larger piece first fits the registers; 6 + 7 does."""
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    src = _emit(gfx950_iim, assembler, mi, **_DU256)
+    assert "not supported for this schedule" not in src and "start-parity byte fix-up" not in src
+    assert "scaleMXSA[modtile]: byte fix-up" in src and "scaleMXSB[modtile]: byte fix-up" in src
+    body = _regions(src)["MAINLOOP_C0"]
+    # two read events: tiles 0..5 (three pair dwords), and tiles 6..12 (three pair dwords and the mod tile)
+    reads = re.findall(r"// scale%s\[(group\d|modtile),K=0\]" % tc, body)
+    assert sorted(reads) == sorted(["group0", "group1", "group2", "group3", "group4", "group5", "modtile"]), reads
+    assert len(re.findall(r"v_perm_b32 .*// scale%s\[modtile\]" % tc, body)) == 1
+
+
 # ---------------------------------------------------------------------------
 # "modtile" store epilogue: the mod tile's per-wave distance
 

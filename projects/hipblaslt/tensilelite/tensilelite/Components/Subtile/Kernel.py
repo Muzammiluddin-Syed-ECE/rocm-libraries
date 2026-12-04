@@ -1594,14 +1594,24 @@ def mainLoop(writer, kernel):
   # is the last, unpaired slot), so only even partition sizes are tried.
   # The dual-period schedule reads the scales of a dimension as one event
   # whatever the partitioning, so it keeps its forced split.  Otherwise the
-  # partitioned dimension is cut in two at an even tile, largest first.
+  # partitioned dimension is cut in two at an even tile, largest first, and
+  # if no such cut fits the registers, in more pieces: equal even pieces and
+  # the odd rest (with the mod tile) last.  The pieces are multiples of the
+  # global-read width, as for every odd dimension (a piece list is taken as
+  # given, MFMASchedulerConfig._normalize_partition_sizes aligns a size).
   modPartDim = None
   if forcedPartition is None and len(candidates) > 1:
-    for t_, idx_, full_ in (('SA', 0, M), ('SB', 1, N)):
+    for t_, idx_, full_, gr_ in (('SA', 0, M, grAGran), ('SB', 1, N, grBGran)):
       if scaleModeOf.get(t_) == "modtile" and any(c[idx_] != full_ for c in candidates):
         modPartDim = idx_
         other_ = candidates[0][1 - idx_]
         sizes_ = [full_] + [s_ for s_ in range(full_ - 1, 0, -1) if s_ % 2 == 0 and 2 * s_ >= full_]
+        step_ = max(2, int(gr_.mn))
+        for s_ in range(full_ - 1, 1, -1):
+          if s_ % 2 == 0 and s_ % step_ == 0 and 2 * s_ < full_:
+            k_ = full_ // s_
+            rest_ = full_ - k_ * s_
+            sizes_.append([s_] * k_ + [rest_] if 2 * rest_ >= s_ else [s_] * (k_ - 1) + [s_ + rest_])
         candidates = [((s_, other_) if idx_ == 0 else (other_, s_)) for s_ in sizes_]
   fits = False
   for partSizeM, partSizeN in candidates:
@@ -1644,19 +1654,30 @@ def mainLoop(writer, kernel):
           scaleBodiesTensors=tuple(t for t in scalePermTensors if scaleModeOf[t] == "bodies"),
       )
 
-      scheduler = LogicalScheduler(cfg)
-      scheduler.build()
+      candidate = LogicalScheduler(cfg)
+      try:
+        candidate.build()
+      except AssertionError:
+        # A cut in more than two pieces (a list) for which the register
+        # assignment does not converge is not a candidate.
+        if not isinstance(partSizeM, list) and not isinstance(partSizeN, list):
+          raise
+        candidate = None
+        break
+      scheduler = candidate
       if not scheduler.scalePermUnsupported:
           break
       scalePermTensors = tuple(t for t in scalePermTensors
                                if t not in scheduler.scalePermUnsupported)
+    if candidate is None:
+      continue
 
     numVgpr = scheduler.getNumVgpr(tiA, tiB, scaleTiA, scaleTiB)
     if vgprUsed + numVgpr <= vgprBudget:
         fits = True
         break
   if modPartDim is not None and not fits:
-    # no even two-way split fits the registers: per-tile reads and the usual candidates
+    # no even split fits the registers: the dimension continues without "modtile"
     raise OddScaleModeWithdrawn(modPartDim)
   for t, ti in (('SA', scaleTiA), ('SB', scaleTiB)):
     if ti is not None:
