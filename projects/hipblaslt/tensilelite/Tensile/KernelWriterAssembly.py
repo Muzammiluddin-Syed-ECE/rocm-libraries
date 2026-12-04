@@ -16673,9 +16673,14 @@ class KernelWriterAssembly(KernelWriter):
         # DPP-fold admission: honest availableBlockMaxVgpr probe (hole-aware, no
         # faith clause).  With ValuC-slot reuse the fold's only fresh high-water
         # is this cvt block; batchB pack + blended store src reuse dead ValuC slots.
+        # WavefrontSize != 32 must match the dispatch gate (is16bitSubtile in
+        # GlobalWriteBatch): the ds_bpermute/permlane32 shuffle is wave64-only, so on
+        # wave32 the fold never dispatches -- gate it here too, or we would reserve the
+        # fold's cvt windows for a fold that can never fire.
         foldCvtTotal  = _cvtLayout(withFold=True)[0].total()
-        foldFits      = useSubtile and len(miwt) >= 2 and miwt[0] >= 4 and \
-                        self.vgprPool.availableBlockMaxVgpr(maxVgpr, foldCvtTotal, 2) >= foldCvtTotal
+        foldFits      = useSubtile and len(miwt) >= 2 and miwt[0] >= 4 \
+                        and kernel["WavefrontSize"] != 32 \
+                        and self.vgprPool.availableBlockMaxVgpr(maxVgpr, foldCvtTotal, 2) >= foldCvtTotal
         isSubtileFold = bool(kernel.get("DPPStoreFold")) and foldFits
 
         scratch, foldVoff, foldBlend = _cvtLayout(withFold=isSubtileFold)

@@ -23,7 +23,7 @@
 from ..ExecutionPolicy import isPersistent
 from rocisa.code import Label, Module, RegSet, TextBlock
 from rocisa.container import SMEMModifiers, VOP3PModifiers, MUBUFModifiers, GLOBALModifiers, \
-  SDWAModifiers, replaceHolder, EXEC, VCC, vgpr, sgpr, ContinuousRegister, mgpr, MemTokenData
+  SDWAModifiers, DPPModifiers, replaceHolder, EXEC, VCC, vgpr, sgpr, ContinuousRegister, mgpr, MemTokenData
 from rocisa.enum import CvtType, HighBitSel, RoundType, SaturateCastType, SelectBit, CacheScope
 from rocisa.instruction import BufferAtomicAddF32, BufferAtomicCmpswapB32, \
   BufferAtomicPkAddBF16, GlobalLoadB32, GlobalStoreB32, SLoadB128, \
@@ -2346,50 +2346,76 @@ class GlobalWriteBatchWriter:
               blockIdxM = tt0 - 1
               guardMSgpr = self.parentWriter.states.subtileM32ValidBlocksSgpr
 
-              # DPP store-repack fold: fold this pair (batchB, m-rows 32-63) with the
-              # PREVIOUS pair (batchA, m-rows 0-31) into two coalesced all-lanes stores.
-              # Gate: (a) fold is enabled and allocated (vgprStoreData >= 0), (b) a
-              # previous pair exists at elementIdx-2/-3 with tt0-3 in the same N group,
-              # (c) all 4 M-blocks provably valid (guardMSgpr is None).  On the first
-              # pair (batchA, pairIdx even), we defer -- skip the store, the second pair
-              # (batchB) will consume both when it fires.
-              pairIdx = (tt0 - 1) // 2
+              # DPP store-repack fold: coalesce two M-adjacent subtile pairs (batchA =
+              # prev pair tt0-3/tt0-2, batchB = this pair tt0-1/tt0; they share the same
+              # 16 cache lines) into two all-lanes coalesced stores.  A fold GROUP is two
+              # consecutive same-N pairs; the LATER pair (odd pairIdx) fires the fold, the
+              # FIRST pair (even pairIdx) defers its store.  Works WITH the M-block guard:
+              # when guardMSgpr is set the fold is gated at RUNTIME on all-4-blocks-valid,
+              # falling back to two unfolded guarded stores otherwise.
+              pairIdx    = (tt0 - 1) // 2
               foldActive = (self.cvtVgprStruct.vgprStoreData >= 0)
-              prevSba0Idx = elementIdx - 3
-              prevSba1Idx = elementIdx - 2
-              prevPairExists = (foldActive and pairIdx % 2 == 1
-                                and prevSba0Idx >= 0 and prevSba1Idx >= 0
-                                and self.batchElements[prevSba0Idx][1] == tt0 - 3
-                                and self.batchElements[prevSba1Idx][1] == tt0 - 2
-                                and self.batchElements[prevSba0Idx][0] == blockIdxN
-                                and self.batchElements[prevSba1Idx][0] == blockIdxN
-                                and guardMSgpr is None)
+              def _foldPairAt(i0, i1, loTt0):
+                return (0 <= i0 and i1 < len(self.batchElements)
+                        and self.batchElements[i0][1] == loTt0
+                        and self.batchElements[i1][1] == loTt0 + 1
+                        and self.batchElements[i0][0] == blockIdxN
+                        and self.batchElements[i1][0] == blockIdxN)
+              # First pair: defer ONLY if the second pair is actually present in this batch
+              # and this N group -- else its deferred store would be silently dropped.
+              isFoldFirst  = (foldActive and pairIdx % 2 == 0
+                              and _foldPairAt(elementIdx + 1, elementIdx + 2, tt0 + 1))
+              isFoldSecond = (foldActive and pairIdx % 2 == 1
+                              and _foldPairAt(elementIdx - 3, elementIdx - 2, tt0 - 3))
 
-              # Deferral is only safe when guardMSgpr is None (full-tile path): if it is set,
-              # we fall through to the unfolded path for BOTH pairs, so the first pair must
-              # emit its own store.  Never defer if the fold cannot actually fire.
-              canFold = foldActive and guardMSgpr is None
-              if canFold and pairIdx % 2 == 0:
-                # First pair of a fold group: defer (the second pair fires the coalesced store).
-                # Still emit the OOB guard so the label structure is consistent.
+              if isFoldFirst:
+                # Defer this pair's store; the second pair's fold emits both.  Keep the
+                # N-group OOB guard so label/SrdD bookkeeping matches the un-folded path.
                 skipLabel = self._emitSubtileOobGuard(storeCodeModule, blockIdxM, blockIdxN,
                                                       labelPrefix="subtile_skip_store")
                 if skipLabel is not None:
                   storeCodeModule.add(skipLabel)
                 self.storesIssued += 1
-              elif prevPairExists:
-                # Second pair of a fold group: emit two coalesced stores covering both pairs.
-                aAddr  = self.ss.elementAddr[prevSba0Idx]
-                aS0    = self.ss.elementSumIdx[prevSba0Idx]
-                aS1    = self.ss.elementSumIdx[prevSba1Idx]
+              elif isFoldSecond:
+                # Second pair of a group: fold batchA (prev, deferred) + batchB (this).
                 lowBlockM = tt0 - 3
+                aAddr = self.ss.elementAddr[elementIdx - 3]
+                aS0   = self.ss.elementSumIdx[elementIdx - 3]
+                aS1   = self.ss.elementSumIdx[elementIdx - 2]
                 skipLabel = self._emitSubtileOobGuard(storeCodeModule, lowBlockM, blockIdxN,
                                                       labelPrefix="subtile_skip_store")
-                storeCodeModule.add(self._emit16bitSubtilePairedStoreRepack(
-                  aAddr, aS0, aS1, prefixOffset,
-                  sumIdx0, sumIdx1, partnerAddrCalc,
-                  tt0=tt0 - 3, blockIdxM=lowBlockM, blockIdxN=blockIdxN,
-                  forceSlc=fusedA2APushPass))
+                if guardMSgpr is not None:
+                  # Runtime gate: all 4 M-blocks valid -> coalesced fold; else -> two
+                  # unfolded guarded paired stores covering BOTH deferred batchA and batchB.
+                  # The repack (which reuses batchA's now-dead ValuC slots) is entirely
+                  # inside the valid branch, so the fallback reads batchA's accumulators
+                  # intact (the clobbering pack is not taken when we fall back).
+                  afterL = Label(self.parentWriter.labels.getNameInc("subtile_after_fold"),
+                                 f"after fold tt0={tt0}")
+                  fbL    = Label(self.parentWriter.labels.getNameInc("subtile_fold_fallback"),
+                                 f"fold fallback tt0={tt0}")
+                  storeCodeModule.add(_scmpGtU32(self.parentWriter, sgpr("SubtileMGuard"), tt0,
+                                                 comment=f"fold: all 4 M-blocks valid? (MGuard > {tt0})"))
+                  storeCodeModule.add(SCBranchSCC0(labelName=fbL.getLabelName(),
+                                                   comment="not all 4 valid -> unfolded fallback"))
+                  storeCodeModule.add(self._emit16bitSubtilePairedStoreRepack(
+                    aAddr, aS0, aS1, prefixOffset, sumIdx0, sumIdx1, partnerAddrCalc,
+                    tt0=lowBlockM, blockIdxM=lowBlockM, blockIdxN=blockIdxN,
+                    forceSlc=fusedA2APushPass))
+                  storeCodeModule.add(SBranch(labelName=afterL.getLabelName(),
+                                              comment="skip unfolded fallback"))
+                  storeCodeModule.add(fbL)
+                  self._emitGuardedPairedNoRepack(storeCodeModule, elementIdx - 3, elementIdx - 2,
+                                                  prefixOffset, blockIdxN, forceSlc=fusedA2APushPass)
+                  self._emitGuardedPairedNoRepack(storeCodeModule, partnerElementIdx, elementIdx,
+                                                  prefixOffset, blockIdxN, forceSlc=fusedA2APushPass)
+                  storeCodeModule.add(afterL)
+                else:
+                  # Fully interior (no M-block guard): unconditional fold.
+                  storeCodeModule.add(self._emit16bitSubtilePairedStoreRepack(
+                    aAddr, aS0, aS1, prefixOffset, sumIdx0, sumIdx1, partnerAddrCalc,
+                    tt0=lowBlockM, blockIdxM=lowBlockM, blockIdxN=blockIdxN,
+                    forceSlc=fusedA2APushPass))
                 if skipLabel is not None:
                   storeCodeModule.add(skipLabel)
                 self.storesIssued += 1
@@ -3825,6 +3851,36 @@ class GlobalWriteBatchWriter:
     module.addComment1("DPP repack store 2: odd n-columns (quad_perm [1,1,3,3])")
     emitCoalescedStore(evenPerm=[1,1,3,3], oddPerm=[1,1,3,3], tag=f"odd-cols tt0={tt0}")
     return module
+
+  def _emitGuardedPairedNoRepack(self, storeCodeModule, sba0Idx: int, sba1Idx: int, prefixOffset: int, blockIdxN: int, forceSlc: bool = False):
+    """Non-repack guarded paired store for one (sba=0, sba=1) pair -- the DPP-fold
+    fallback when not all 4 M-blocks are valid at runtime.  No N-group OOB guard here
+    (the caller already emitted it for the fold); only the both-blocks-valid check +
+    scalar fallback."""
+    tt0      = self.batchElements[sba1Idx][1]
+    addrCalc = self.ss.elementAddr[sba0Idx]
+    sIdx0    = self.ss.elementSumIdx[sba0Idx]
+    sIdx1    = self.ss.elementSumIdx[sba1Idx]
+    blockIdxM = tt0 - 1
+    guardMSgpr = self.parentWriter.states.subtileM32ValidBlocksSgpr
+    if guardMSgpr is not None:
+      afterL = Label(self.parentWriter.labels.getNameInc("subtile_after_paired"), f"after fb-paired tt0={tt0}")
+      fbL    = Label(self.parentWriter.labels.getNameInc("subtile_scalar_fallback"), f"fb scalar d0={tt0-1}")
+      storeCodeModule.add(_scmpGtU32(self.parentWriter, sgpr("SubtileMGuard"), tt0,
+                                     comment=f"fb-paired: both M-blocks valid? (MGuard > {tt0})"))
+      storeCodeModule.add(SCBranchSCC0(labelName=fbL.getLabelName(), comment=f"only d0={tt0-1} valid -> scalar"))
+      storeCodeModule.add(self._emit16bitSubtilePairedStore(addrCalc, sIdx0, sIdx1, prefixOffset, tt0 - 1, blockIdxM=blockIdxM, blockIdxN=blockIdxN, forceSlc=forceSlc))
+      storeCodeModule.add(SBranch(labelName=afterL.getLabelName(), comment="skip scalar"))
+      storeCodeModule.add(fbL)
+      # Guard: sba=0 (M-block tt0-1) must be valid before the scalar orphan store.  If
+      # MGuard <= tt0-1 then even sba=0 is OOB and neither store should fire.
+      storeCodeModule.add(_scmpGtU32(self.parentWriter, sgpr("SubtileMGuard"), tt0 - 1,
+                                     comment=f"fb-scalar: sba=0 valid? (MGuard > {tt0-1})"))
+      storeCodeModule.add(SCBranchSCC0(labelName=afterL.getLabelName(), comment=f"sba=0 OOB -> skip scalar store"))
+      storeCodeModule.add(self._emit16bitSubtileScalarStore(addrCalc, sIdx0, prefixOffset, tt0 - 1, blockIdxM=blockIdxM, blockIdxN=blockIdxN, forceSlc=forceSlc))
+      storeCodeModule.add(afterL)
+    else:
+      storeCodeModule.add(self._emit16bitSubtilePairedStore(addrCalc, sIdx0, sIdx1, prefixOffset, tt0 - 1, blockIdxM=blockIdxM, blockIdxN=blockIdxN, forceSlc=forceSlc))
 
   def _emit16bitSubtilePairedStore(self, addrCalc, sumIdx0: int, sumIdx1: int, prefixOffset: int, tt0: int = 0, blockIdxM: int = 0, blockIdxN: int = 0, forceSlc: bool = False) -> Module:
     """Emit a paired 16bit store combining sba=0 and sba=1 subtile data.
