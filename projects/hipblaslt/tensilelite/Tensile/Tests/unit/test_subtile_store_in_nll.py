@@ -72,7 +72,6 @@ def test_disabled_path_has_no_rejection():
         (lambda s: s.update(SourceSwap=False), "requires SourceSwap=1"),
         (lambda s: s.update(StreamK=3), "requires StreamK=0"),
         (lambda s: s.update(GlobalSplitU=0), "requires GlobalSplitU=1"),
-        (lambda s: s.update(NonTemporalD=0), "requires NonTemporalD bit 0x4"),
         (lambda s: s.update(AssertFree0ElementMultiple=8), "MacroTile-aligned M"),
         (lambda s: s["ProblemType"].update(UseScaleD=True), "does not support scaleD"),
         (lambda s: s["ProblemType"].update(OutputAmaxD=True), "does not support amaxD"),
@@ -86,6 +85,13 @@ def test_narrow_scope_validation(mutate, reason):
 
 def test_admissible_scope_is_enabled():
     assert subtileStoreInNLLRejectionReason(_admissible_state()) is None
+
+
+@pytest.mark.parametrize("non_temporal_d", range(8))
+def test_all_non_temporal_d_values_are_admissible(non_temporal_d):
+    state = _admissible_state()
+    state["NonTemporalD"] = non_temporal_d
+    assert subtileStoreInNLLRejectionReason(state) is None
 
 
 def test_universal_problem_type_is_allowed_under_explicit_runtime_contract():

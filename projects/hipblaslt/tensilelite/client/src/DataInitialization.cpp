@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <iostream>
 #include <list>
 #include <map>
@@ -983,6 +984,13 @@ namespace TensileLite
             m_rotatingMode   = args["rotating-buffer-mode"].as<int32_t>();
             m_boundsCheck    = args["bounds-check"].as<BoundsCheckMode>();
             m_curBoundsCheck = m_boundsCheck;
+            if(auto const* nullBias = std::getenv("TENSILE_NULL_BIAS_INPUT");
+               nullBias != nullptr && std::string(nullBias) == "1")
+            {
+                std::cout << "TENSILE_NULL_BIAS_INPUT=1: preserving UseBias metadata "
+                             "and passing null runtime bias pointers."
+                          << std::endl;
+            }
 
             if(m_boundsCheck == BoundsCheckMode::GuardPageAll)
             {
@@ -3054,6 +3062,17 @@ namespace TensileLite
             inputs->batchD    = (void**)batchPtrs[ContractionProblemGemm::TENSOR::D];
             inputs->batchBias         = (void**)batchPtrs[ContractionProblemGemm::TENSOR::BIAS];
             inputs->batchGateResidual = (void**)batchPtrs[ContractionProblemGemm::TENSOR::GATE_RESIDUAL];
+
+            // Performance-tuning override: preserve UseBias/bias datatype in the
+            // problem and solution metadata, but exercise the runtime no-bias path.
+            // This mirrors a bias-capable hipBLASLt solution launched with a null
+            // bias pointer; both ordinary and batched bias pointers must be null.
+            if(auto const* nullBias = std::getenv("TENSILE_NULL_BIAS_INPUT");
+               nullBias != nullptr && std::string(nullBias) == "1")
+            {
+                inputs->bias      = nullptr;
+                inputs->batchBias = nullptr;
+            }
 
             inputs->gpu = isGPU;
 

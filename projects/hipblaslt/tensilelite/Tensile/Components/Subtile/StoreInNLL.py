@@ -57,8 +57,6 @@ def subtileStoreInNLLRejectionReason(state: dict) -> Optional[str]:
         (not pt.get("UseScaleD", False) and not pt.get("UseScaleCD", False),
          "SubtileStoreInNLL does not support scaleD"),
         (not pt.get("OutputAmaxD", False), "SubtileStoreInNLL does not support amaxD"),
-        (bool(state.get("NonTemporalD", 0) & 0x4),
-         "SubtileStoreInNLL requires NonTemporalD bit 0x4"),
         (state.get("AssertFree0ElementMultiple", 1) % state.get("MacroTile0", 1) == 0,
          "SubtileStoreInNLL requires full MacroTile-aligned M"),
         (state.get("AssertFree1ElementMultiple", 1) % state.get("MacroTile1", 1) == 0,
