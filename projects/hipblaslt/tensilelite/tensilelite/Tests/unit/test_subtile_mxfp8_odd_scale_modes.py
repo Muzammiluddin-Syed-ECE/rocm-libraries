@@ -10,9 +10,6 @@ see SubtileScaleEmit.requestedOddScaleMode.
   pertile  one byte-rotated ds_read_b32 per tile (test_subtile_mxfp8_odd_wavetile.py)
   perm     one aligned ds_read_b32 per tile pair, then one in-place v_perm_b32
            per register; tile t then uses register t//2, byte t%2 + 2*phase
-  bodies   the same aligned reads and no fix-up: the scaled loop sections are
-           emitted once per start-parity combination and each wave branches to
-           its copy, where tile t uses register (t+p)//2, byte (t+p)%2 + 2*phase
 
 These tests pin:
   * a pure-Python model of the permute: for every odd tile count and both
@@ -100,24 +97,6 @@ def test_perm_model_gives_the_even_operand_rule(numTiles, firstTile):
             assert got == _scale(firstTile + t, phase), (numTiles, firstTile, t, phase)
 
 
-@pytest.mark.parametrize("numTiles", [1, 3, 5, 7, 9, 11, 13, 15])
-@pytest.mark.parametrize("firstTile", [0, 1, 6, 7, 9, 18])
-def test_bodies_model_operand_rule(numTiles, firstTile):
-    """Aligned group reads, no fix-up: in the copy for parity p tile t is at register (t+p)//2, byte (t+p)%2 + 2*phase."""
-    parity, firstGroup = firstTile & 1, firstTile >> 1
-    regs = [_group_dword(_scale, firstGroup + i) for i in range((numTiles + 1) // 2)]
-    for t in range(numTiles):
-        for phase in (0, 1):
-            pos = t + parity
-            assert pos // 2 < len(regs)
-            assert regs[pos // 2].to_bytes(4, "little")[pos % 2 + 2 * phase] == _scale(firstTile + t, phase)
-    if numTiles > 1 or parity:
-        # the other parity's copy reads a different tile's scale somewhere
-        wrong = 1 - parity
-        assert any(regs[min((t + wrong) // 2, len(regs) - 1)].to_bytes(4, "little")[(t + wrong) % 2]
-                   != _scale(firstTile + t, 0) for t in range(numTiles))
-
-
 def test_perm_applied_twice_corrupts_a_mid_group_start():
     """Why the fix-up must run exactly once per read."""
     sel = SSE.scalePermSelector(1)
@@ -176,15 +155,29 @@ def test_one_tile_dimensions_are_switched_separately(monkeypatch):
         SSE.requestedOddScaleMode(_kernel((1, 1)), 0)
 
 
-def test_bodies_mode_selection(monkeypatch):
+@pytest.mark.parametrize("env, value, kernelTiles, dim", [
+    (SSE.ODD_SCALE_MODE_ENV, "bodies", (5, 4), 0),
+    (SSE.ODD_SCALE_MODE_ENV, "bodies,perm", (5, 5), 0),
+    (SSE.ODD_SCALE_MODE_ENV, "perm,bodies", (5, 5), 1),
+    (SSE.ODD_SCALE_MODE_ENV, "modtile,bodies", (5, 5), 1),
+    (SSE.ODD_SCALE_MODE_ENV, "bodies", (1, 4), 0),            # a one-tile dimension looks at the main switch too
+    (SSE.ODD_SCALE_ONE_TILE_MODE_ENV, "bodies", (1, 1), 1),
+    (SSE.ODD_SCALE_ONE_TILE_MODE_ENV, "perm,bodies", (1, 1), 1),
+])
+def test_removed_bodies_mode_is_rejected(monkeypatch, env, value, kernelTiles, dim):
+    """The dropped scheme with one loop copy per start parity is an unknown mode: an error, never another mode."""
+    monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV, raising=False)
+    monkeypatch.delenv(SSE.ODD_SCALE_ONE_TILE_MODE_ENV, raising=False)
+    monkeypatch.setenv(env, value)
+    assert "bodies" not in SSE.ODD_SCALE_MODES + SSE.ODD_SCALE_ONE_TILE_MODES + SSE.GROUP_READ_SCALE_MODES
+    with pytest.raises(ValueError, match="%s=.*bodies.*: expected one of" % env):
+        SSE.requestedOddScaleMode(_kernel(kernelTiles), dim)
+
+
+def test_removed_bodies_mode_fails_kernel_generation(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "bodies")
-    monkeypatch.setenv(SSE.ODD_SCALE_ONE_TILE_MODE_ENV, "bodies")
-    assert SSE.requestedOddScaleMode(_kernel((5, 4)), 0) == "bodies"
-    assert SSE.requestedOddScaleMode(_kernel((5, 4)), 1) == "pertile"
-    assert SSE.requestedOddScaleMode(_kernel((1, 1)), 1) == "bodies"
-    k = _kernel((5, 5))
-    k["PrefetchAcrossPersistent"] = 1     # its per-NLL injection is not duplicated per body
-    assert SSE.requestedOddScaleMode(k, 0) == "pertile"
+    with pytest.raises(ValueError, match="expected one of pertile, perm, modtile, remap"):
+        _emit(gfx950_iim, assembler, _ODD_M5_2W)
 
 
 # ---------------------------------------------------------------------------
@@ -538,127 +531,6 @@ def test_one_tile_perm_single_period_16x16(_gp_gfx950, gfx950_iim, assembler, mo
 
 
 # ---------------------------------------------------------------------------
-# "bodies": one copy of the scaled loop sections per start-parity combination.
-# ---------------------------------------------------------------------------
-def _bodies(src):
-    """Text of each scale body of the main/exit section and of the tail, by index."""
-    main = {int(m.group(1)): m.group(2) for m in re.finditer(
-        r"/\* scale body (\d): \{[^}]*\} \*/\n(.*?)(?=/\* scale body \d: |label_SkipToEnd:)", src, re.S)}
-    tail = {int(m.group(1)): m.group(2) for m in re.finditer(
-        r"/\* TAILLOOP scale body (\d): \{[^}]*\} \*/\n(.*?)(?=/\* TAILLOOP scale body \d: |label_TailScaleBodyJoin:)", src, re.S)}
-    return main, tail
-
-
-def _operands(text):
-    """{(a, b, phase): (scaleA reg, scaleB reg, selA, selB)} of a body's first MFMA per tile and phase."""
-    out = {}
-    for m in _MFMA.finditer(text):
-        out.setdefault((int(m.group(7)), int(m.group(8)), m.group(5)), (m.group(1), m.group(2), m.group(3), m.group(4)))
-    return out
-
-
-def _masked(text):
-    text = re.sub(r"_SP\d", "", text)
-    text = re.sub(r"(v_mfma_scale\S* \S+ \S+ \S+ \S+) v\d+, v\d+ op_sel:\[\d,\d\]", r"\1 <scale>", text)
-    lines = [l.split("//")[0].rstrip() for l in text.splitlines() if "// scale body" not in l]
-    return [l for l in lines if l]      # without the branch that ends every copy but the last
-
-
-def test_bodies_structure_one_odd_dimension_multi_wave(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
-    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "bodies")
-    src = _emit(gfx950_iim, assembler, _ODD_M5_2W)
-    assert "v_perm_b32" not in src
-    # aligned group reads through one address register, as for "perm"
-    assert sorted({(w, i) for w, i, _ in _scale_reads(src, "MXSA")}) == [("group", 0), ("group", 1), ("group", 2)]
-    assert len({r for _, _, r in _scale_reads(src, "MXSA")}) == 1
-    main, tail = _bodies(src)
-    assert sorted(main) == [0, 1] and sorted(tail) == [0, 1]
-    # the copies differ only in MFMA scale operands and label names
-    assert _masked(main[0]) == _masked(main[1]) and _masked(tail[0]) == _masked(tail[1])
-    # dispatch: main entry, both preloop exits and the tail; several waves in M -> the wave index
-    for label in ("label_ScaleBodyMainEntry:", "label_SkipToNGLL:", "label_SkipToNLL:",
-                  "label_LoopBeginL_SP0:", "label_LoopBeginL_SP1:", "label_SkipToNGLL_SP1:", "label_SkipToNLL_SP1:",
-                  "label_TailScaleBody_SP1:", "label_TailScaleBodyJoin:"):
-        assert src.count("\n" + label) == 1, label
-    assert "sgprScaleByteOffMXSA" not in src
-    assert re.search(r"v_readfirstlane_b32 s\d+, v\[vgprSerial\]\s*// scaleMXSA: this wave's first Serial\n"
-                     r"s_bitcmp1_b32 s\d+, 6\s", src)
-    # operand rule: copy p reads tile t from the register of group (t+p)//2, byte (t+p)%2
-    groupReg = {i: m.group(1) for m in _READ.finditer(main[0]) if m.group(4) == "MXSA" for i in [int(m.group(6))]}
-    assert sorted(groupReg) == [0, 1, 2]
-    for p in (0, 1):
-        ops = _operands(main[p])
-        assert {a for a, _, _ in ops} == set(range(5))
-        for (a, b, phase), (sa, sb, selA, selB) in ops.items():
-            assert sa == groupReg[(a + p) // 2] and selA == str((a + p) % 2), (p, a)
-            assert selB == str(b % 2)
-        topsA = {(a, phase): v[0] for (a, b, phase), v in _operands(tail[p]).items()}
-        assert topsA, "tail body %d has MFMAs" % p
-
-
-def test_bodies_single_wave_dispatches_on_the_workgroup_parity(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
-    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "bodies")
-    src = _emit(gfx950_iim, assembler, _ODD_M5_1W)
-    main, tail = _bodies(src)
-    assert sorted(main) == [0, 1] and sorted(tail) == [0, 1]
-    assert len(re.findall(r"s_bitcmp1_b32 s\[sgprScaleByteOffMXSA\], 0", src)) == 4   # NGLL, NLL, main, tail
-    assert "this wave's first Serial" not in src
-
-
-def test_bodies_both_dimensions_give_four_copies(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
-    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "bodies")
-    src = _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
-    main, tail = _bodies(src)
-    assert sorted(main) == [0, 1, 2, 3] and sorted(tail) == [0, 1, 2, 3]
-    regA = {int(m.group(6)): m.group(1) for m in _READ.finditer(main[0]) if m.group(4) == "MXSA"}
-    regB = {int(m.group(6)): m.group(1) for m in _READ.finditer(main[0]) if m.group(4) == "MXSB"}
-    for q in range(4):
-        assert _masked(main[q]) == _masked(main[0])
-        pA, pB = q & 1, q >> 1
-        for (a, b, phase), (sa, sb, selA, selB) in _operands(main[q]).items():
-            assert (sa, selA) == (regA[(a + pA) // 2], str((a + pA) % 2))
-            assert (sb, selB) == (regB[(b + pB) // 2], str((b + pB) % 2))
-    # B parity is bit 7 of Serial with two waves in M (wave = waveM + 2 * waveN)
-    assert re.search(r"// scaleMXSB: this wave's first Serial\ns_bitcmp1_b32 s\d+, 7\s", src)
-
-
-def test_bodies_partitioned_dimension_dual_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
-    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "bodies")
-    src = _emit(gfx950_iim, assembler, _ODD_M9_2W)
-    main, _ = _bodies(src)
-    regA = {int(m.group(6)): m.group(1) for m in _READ.finditer(main[0]) if m.group(4) == "MXSA"}
-    assert sorted(regA) == [0, 1, 2, 3, 4]
-    for p in (0, 1):
-        ops = _operands(main[p])
-        assert {a for a, _, _ in ops} == set(range(9))
-        for (a, b, phase), (sa, _sb, selA, _selB) in ops.items():
-            assert (sa, selA) == (regA[(a + p) // 2], str((a + p) % 2))
-
-
-def test_bodies_one_tile_single_period_16x16(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
-    monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV, raising=False)
-    monkeypatch.setenv(SSE.ODD_SCALE_ONE_TILE_MODE_ENV, "bodies")
-    src = _emit(gfx950_iim, assembler, _SKINNY_SQ, **_DU256)
-    assert "v_perm_b32" not in src
-    main, tail = _bodies(src)
-    assert sorted(main) == [0, 1, 2, 3] and sorted(tail) == [0, 1, 2, 3]
-    for q in range(4):
-        assert _masked(main[q]) == _masked(main[0])
-        sels = {(m.group(3), m.group(4)) for m in _MFMA.finditer(main[q])}
-        assert sels == {(str(q & 1), str(q >> 1))}, "body %d reads byte p of the aligned dword" % q
-    # one aligned read per dimension and body, through an address without the parity
-    assert "byte-rotated LR" not in src
-
-
-def test_bodies_falls_back_when_the_odd_dimension_is_partitioned(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
-    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "bodies")
-    src = _emit(gfx950_iim, assembler, _ODD_M13, **_DU256)
-    assert "scale body" not in src and "_SP0" not in src
-    assert "odd scale mode bodies not supported for this schedule" in src
-    assert {w for w, _, _ in _scale_reads(src, "MXSA")} == {"tile"}
-
-
-# ---------------------------------------------------------------------------
 # "modtile": wave w owns tiles w*(n-1) .. w*(n-1)+n-2 and the mod tile
 # W*(n-1)+w.  Model of the ownership, of the guard count and of the mod tile's
 # byte selection, then the emitted structure.
@@ -765,7 +637,7 @@ def test_modtile_chain_one_tile_dimension(monkeypatch):
     assert SSE.requestedOddScaleMode(_kernel((1, 1)), 0) == "perm"
     assert SSE.requestedOddScaleMode(_kernel((1, 1)), 1) == "perm"
     # an explicit value of the one-tile switch wins, per dimension
-    for explicit in ("pertile", "bodies", "perm"):
+    for explicit in ("pertile", "perm"):
         monkeypatch.setenv(SSE.ODD_SCALE_ONE_TILE_MODE_ENV, explicit)
         assert SSE.requestedOddScaleMode(_kernel((1, 4)), 0) == explicit
     monkeypatch.setenv(SSE.ODD_SCALE_ONE_TILE_MODE_ENV, "pertile,perm")
@@ -773,7 +645,7 @@ def test_modtile_chain_one_tile_dimension(monkeypatch):
     assert SSE.requestedOddScaleMode(_kernel((1, 1)), 1) == "perm"
     # only "modtile" pulls the one-tile dimension along; the other modes leave it on its own switch
     monkeypatch.delenv(SSE.ODD_SCALE_ONE_TILE_MODE_ENV)
-    for other in ("perm", "bodies", "pertile", "remap"):
+    for other in ("perm", "pertile", "remap"):
         monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, other)
         assert SSE.requestedOddScaleMode(_kernel((1, 5)), 0) == "pertile"
     # an unknown main mode is still an error, also when only a one-tile dimension looks at it
@@ -793,7 +665,7 @@ def test_modtile_chain_is_per_dimension(monkeypatch):
         return d
     one = k((5, 5), (1, 1))      # one wave in both dimensions
     for setting, expect in (("modtile,pertile", ("perm", "pertile")), ("pertile,modtile", ("pertile", "perm")),
-                            ("modtile,bodies", ("perm", "bodies")), ("perm,modtile", ("perm", "perm")),
+                            ("perm,modtile", ("perm", "perm")),
                             ("modtile,perm", ("perm", "perm")), ("pertile,perm", ("pertile", "perm")),
                             ("perm,pertile", ("perm", "pertile")), ("remap,modtile", ("pertile", "perm"))):
         monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, setting)
@@ -1054,7 +926,7 @@ def test_modtile_distance_is_recomputed_when_the_sgpr_budget_is_exceeded(_gp_gfx
 
 def test_modtile_distance_hold_does_not_touch_the_other_modes(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     import tensilelite.KernelWriterAssembly as KWA
-    for mode in (None, "perm", "bodies"):
+    for mode in (None, "perm"):
         if mode is None:
             monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV, raising=False)
         else:

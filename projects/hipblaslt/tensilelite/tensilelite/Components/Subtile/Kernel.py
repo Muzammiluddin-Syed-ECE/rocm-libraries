@@ -1656,7 +1656,6 @@ def mainLoop(writer, kernel):
         tailPartitionSizeM=tailPartitionSizeM,
         scalePermTensors=tuple(t for t in scalePermTensors if scaleModeOf[t] == "perm"),
         scaleModTensors=tuple(t for t in scalePermTensors if scaleModeOf[t] == "modtile"),
-        scaleBodiesTensors=tuple(t for t in scalePermTensors if scaleModeOf[t] == "bodies"),
     )
 
     scheduler = LogicalScheduler(cfg)
