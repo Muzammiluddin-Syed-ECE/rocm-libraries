@@ -3695,17 +3695,22 @@ class GlobalWriteBatchWriter:
                                          partnerAddrCalc,
                                          tt0: int = 0, blockIdxM: int = 0, blockIdxN: int = 0,
                                          forceSlc: bool = False) -> Module:
-    """DPP store-repack (SubtileStoreCachelineFill) -- develop ds_bpermute path.
+    """DPP store-repack (SubtileStoreCachelineFill) -- develop permlane16 path.
 
     Folds two M-adjacent paired stores (batchA = sumIdx0/1 at addrCalc, m-rows 0-31;
     batchB = partnerSumIdx0/1 at partnerAddrCalc, m-rows 32-63 -- the two pairs share
-    the same 16 cache lines) into TWO all-lanes coalesced stores using the same
-    ds_bpermute + v_permlane32_swap shuffle develop already uses for single pairs,
-    then a v_cndmask DPP blend (odd-lane mask): even lanes carry batchA (CL bytes
-    0-63), odd lanes carry batchB pulled via quad_perm (CL bytes 64-127).
+    the same 16 cache lines) into TWO all-lanes coalesced stores using the AITER
+    two-`v_permlane16_swap` register shuffle (no ds_bpermute LDS round-trip), then a
+    v_cndmask DPP blend (odd-lane mask): even lanes carry batchA (CL bytes 0-63), odd
+    lanes carry batchB pulled via quad_perm (CL bytes 64-127).
 
-    This is the minimal-correct v1 for develop:
-      - ds_bpermute shuffle only (no permlane16 fast path)
+    permlane16 reorders lanes differently than ds_bpermute, so the store address uses a
+    (lane_group&1)*12-row byte delta (computed into the now-dead vPermAddr slot) in place
+    of the ds_bpermute path's lane_group*8.  The single paired store (DPPStoreFold=False)
+    still uses ds_bpermute -- only the fold's shuffle is swapped here.
+
+    This is the minimal-correct develop fold:
+      - v_permlane16_swap shuffle (register-only, no LDS)
       - soffset=0 (correct for non-StreamK subtile on develop)
       - no PLSIN weave gaps, no convert-interleave, no fold<->ring composition
       - Valid only on full-tile paths (caller gates on guardMSgpr is None)
@@ -3754,30 +3759,37 @@ class GlobalWriteBatchWriter:
     module.add(VCvtPkF32to16(dst=vgpr(vPack2+2), src0=vc(partnerSumIdx1, 0), src1=vc(partnerSumIdx1, 1), comment=f"batchB sba1[0:1] -> {typeStr}"))
     module.add(VCvtPkF32to16(dst=vgpr(vPack2+3), src0=vc(partnerSumIdx1, 2), src1=vc(partnerSumIdx1, 3), comment=f"batchB sba1[2:3] -> {typeStr}"))
 
-    # Cross-lane shuffle: ds_bpermute + v_permlane32_swap (same as the single paired store).
-    module.addComment1("ds_bpermute + v_permlane32_swap: assemble batchA + batchB")
-    for k in range(4):
-      module.add(DSBPermuteB32(dst=vgpr(vPack+k),  src0=vgpr(vPermAddr), src1=vgpr(vPack+k),  comment=f"A perm dword {k}"))
-    for k in range(4):
-      module.add(DSBPermuteB32(dst=vgpr(vPack2+k), src0=vgpr(vPermAddr), src1=vgpr(vPack2+k), comment=f"B perm dword {k}"))
-    module.add(SWaitCnt(dscnt=0, comment="wait batchA+batchB ds_bpermute"))
-    module.add(VPermlane32SwapB32(dst=vgpr(vPack+0),  src=vgpr(vPack+2),  comment="A swap 0<->2"))
-    module.add(VPermlane32SwapB32(dst=vgpr(vPack+1),  src=vgpr(vPack+3),  comment="A swap 1<->3"))
-    module.add(VPermlane32SwapB32(dst=vgpr(vPack2+0), src=vgpr(vPack2+2), comment="B swap 0<->2"))
-    module.add(VPermlane32SwapB32(dst=vgpr(vPack2+1), src=vgpr(vPack2+3), comment="B swap 1<->3"))
-
-    # Base address (same compute as the single paired store).
-    bpeCurr = self.parentWriter.states.bpeCexternal
+    # Cross-lane shuffle: v_permlane16_swap (register-only, no ds_bpermute LDS round-trip).
+    # permlane16 reorders lanes differently than ds_bpermute, so the ds_permute gather
+    # index in vPermAddr is dead here -- repurpose that slot to hold the per-lane-group
+    # row-byte delta the new layout needs: destination lane-group lg lands at effective
+    # byte offset [0,32,16,48] for lg=[0,1,2,3]; addrDVgpr already contributes lane_group*8
+    # ([0,8,16,24]B), so the extra delta is [0,24,0,24] = (lg&1)*24B = (lg&1)*12 rows.
+    # Safe to clobber vPermAddr: the fold fires only on full tiles (caller gates on
+    # guardMSgpr is None), so the all-fold batch never reuses the gather index afterward.
     bpeDest = self.parentWriter.states.bpeCexternalGSU1
+    module.addComment1("permlane16 dwordx4: per-lane-group row-byte delta = (lane_group&1)*12 rows")
+    module.add(VAndB32(dst=vgpr(vPermAddr), src0=self.kernel["WavefrontSize"]-1, src1=vgpr("Serial"), comment="lane_id & (WS-1)"))
+    module.add(VLShiftRightB32(dst=vgpr(vPermAddr), shiftHex=4, src=vgpr(vPermAddr), comment="lane_group = lane_id >> 4"))
+    module.add(VAndB32(dst=vgpr(vPermAddr), src0=1, src1=vgpr(vPermAddr), comment="lane_group & 1"))
+    module.add(VMulLOU32(dst=vgpr(vPermAddr), src0=vgpr(vPermAddr), src1=12*bpeDest, comment="(lane_group&1)*12 rows = permlane16 row-byte delta"))
+    module.addComment1("v_permlane16_swap_b32: assemble batchA + batchB (no ds_bpermute)")
+    module.add(VPermlane16SwapB32(dst=vgpr(vPack+0),  src=vgpr(vPack+2),  comment="A swap dwords 0<->2"))
+    module.add(VPermlane16SwapB32(dst=vgpr(vPack+1),  src=vgpr(vPack+3),  comment="A swap dwords 1<->3"))
+    module.add(VPermlane16SwapB32(dst=vgpr(vPack2+0), src=vgpr(vPack2+2), comment="B swap dwords 0<->2"))
+    module.add(VPermlane16SwapB32(dst=vgpr(vPack2+1), src=vgpr(vPack2+3), comment="B swap dwords 1<->3"))
+
+    # Base address: addrDVgpr (encodes lane_group*8) + (lane_group&1)*12-row delta (vPermAddr).
+    bpeCurr = self.parentWriter.states.bpeCexternal
     addrScaleShift = int(log2(bpeCurr // bpeDest)) if bpeCurr > bpeDest else 0
     if addrScaleShift:
       module.add(VLShiftRightB32(dst=vgpr(vAddrScratch), shiftHex=addrScaleShift, src=vgpr(addrDVgpr),
                                  comment=f"scale addrDVgpr bpe {bpeCurr}->{bpeDest}"))
-      module.add(VAddU32(dst=vgpr(vAddrScratch), src0=vgpr(vAddrScratch), src1=vgpr(vLGDelta),
-                         comment="adjusted D addr = scaled addrDVgpr + lane_group*8"))
+      module.add(VAddU32(dst=vgpr(vAddrScratch), src0=vgpr(vAddrScratch), src1=vgpr(vPermAddr),
+                         comment="adjusted D addr = scaled addrDVgpr + (lane_group&1)*12rows"))
     else:
-      module.add(VAddU32(dst=vgpr(vAddrScratch), src0=vgpr(addrDVgpr), src1=vgpr(vLGDelta),
-                         comment="adjusted D addr = addrDVgpr + lane_group*8"))
+      module.add(VAddU32(dst=vgpr(vAddrScratch), src0=vgpr(addrDVgpr), src1=vgpr(vPermAddr),
+                         comment="adjusted D addr = addrDVgpr + (lane_group&1)*12rows"))
 
     globalOffset = addrCalc.globalOffset * bpeDest // bpeCurr
     halfLine     = (partnerAddrCalc.globalOffset * bpeDest // bpeCurr) - globalOffset
