@@ -278,7 +278,9 @@ def _applyWavePartitionLROffset(module, writer, kernel, tileInfo):
   # skips the wave-partition LR offset.  The dual-period MXFP8 kernel reuses one
   # 256-K scale epoch across ScaleReuse data iterations (load ratio >= 2.0) and
   # DOES need the offset, so it is exempt from the early return.
-  if tileInfo.loadRatioGR >= 2.0 and not kernel.get("_DualPeriodMXFP8"):
+  if (tileInfo.loadRatioGR >= 2.0
+      and not kernel.get("_DualPeriodMXFP8")
+      and not kernel.get("_ScaleFreeMXFP8Schedule")):
     return
 
   wavesize = kernel["WavefrontSize"]

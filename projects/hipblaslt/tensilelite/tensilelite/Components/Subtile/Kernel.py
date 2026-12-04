@@ -1426,6 +1426,10 @@ def mainLoop(writer, kernel):
   grSBGran = ReadGranularity(mn=scaleTiB.localMMATileGrid[0], k=scaleTiB.localMMATileGrid[1]) if scaleTiB else None
 
   schedulerPgr = pgr
+  scaleFreeMXFP8Schedule = bool(
+      kernel.get("_ScaleFreeMXFP8Schedule", False))
+  partitionDirectedSchedule = bool(
+      kernel.get("_DualPeriodMXFP8") or scaleFreeMXFP8Schedule)
   # PrefetchLocalRead selects operand VGPR double-buffering (plr=1) vs a single
   # operand set (plr=0). plr=0 uses the single-partition LR placement, so it
   # pins a single partition (like pgr=0). This enables PGR2+PLR0 (prefetch
@@ -1440,7 +1444,7 @@ def mainLoop(writer, kernel):
   # PrefetchLocalRead=1 on a pgr=0 kernel would double-buffer operands that used
   # to share one set, which overflows the VGPR budget on wide tiles
   # (e.g. BBS MT496x64 MIWaveTile [31,1] needs 256).
-  schedulerPlr = 0 if kernel.get("_DualPeriodMXFP8") else -1
+  schedulerPlr = 0 if partitionDirectedSchedule else -1
 
   M = tiA.localMMATileGrid[0]
   N = tiB.localMMATileGrid[0]
@@ -1455,12 +1459,12 @@ def mainLoop(writer, kernel):
   # on a plr=0 base.  No other subtile configuration enables it, so the behavior
   # of every non-MXFP8 / non-dual-period subtile kernel is unchanged.
   schedulerDoubleBuffer = ()
-  schedulerPartitionPrefetch = bool(kernel.get("_DualPeriodMXFP8"))
+  schedulerPartitionPrefetch = partitionDirectedSchedule
   schedulerPartitionOrder = "m-major"
   forcedPartition = None
   if schedulerPartitionPrefetch:
       assert kernel["PrefetchLocalRead"] == 0, \
-          "dual-period MXFP8 subtile kernel requires PrefetchLocalRead=0"
+          "partition-directed subtile kernel requires PrefetchLocalRead=0"
       schedulerPartitionOrder = "n-major"
       schedulerDoubleBuffer = ('A', 'B')
       # Split the wave's MFMA-tile grid in half along each dim -> a 2x2 partition
@@ -1471,8 +1475,13 @@ def mainLoop(writer, kernel):
       # is 2-coloured by partition-index parity and an odd cycle would make the
       # last partition prefetch into the set it is still reading.  See
       # MFMASchedulerConfig._even_split_size.
-      mnM = max(1, int(lrSAGran.mn) if lrSAGran else 1)
-      mnN = max(1, int(lrSBGran.mn) if lrSBGran else 1)
+      # The scale-free control has no scale TileInfo from which to recover the
+      # MX scale LR granularity.  Pin it to the removed MX path's two-MFMA
+      # granularity so its partition boundaries remain identical.
+      mnM = (2 if scaleFreeMXFP8Schedule
+             else max(1, int(lrSAGran.mn) if lrSAGran else 1))
+      mnN = (2 if scaleFreeMXFP8Schedule
+             else max(1, int(lrSBGran.mn) if lrSBGran else 1))
       forcedPartition = (MFMASchedulerConfig._even_split_size(M, mnM),
                          MFMASchedulerConfig._even_split_size(N, mnN))
 

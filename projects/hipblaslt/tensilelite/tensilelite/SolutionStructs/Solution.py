@@ -1261,6 +1261,25 @@ class Solution(collections.abc.Mapping):
           and not state["ProblemType"]["TLUB"]
           and state["MatrixInstM"] == 16 and state["MatrixInstN"] == 16)
       state["_DualPeriodMXFP8"] = dualPeriodMXFP8
+      # Experimental roofline control: retain the dual-period kernel's data
+      # scheduler while removing both MX scale operands.  This is deliberately
+      # an exact, scale-free FP8 gate on this experiment branch; production
+      # code continues to select the schedule only through _DualPeriodMXFP8.
+      scaleFreeMXFP8Schedule = (
+          isgfx950
+          and state["PrefetchGlobalRead"] == 2
+          and state["PrefetchLocalRead"] == 0
+          and state["DepthU"] == 128
+          and not state["ProblemType"]["MXBlockA"]
+          and not state["ProblemType"]["MXBlockB"]
+          and state["ProblemType"]["DataTypeA"].is8bitFloat()
+          and state["ProblemType"]["DataTypeB"].is8bitFloat()
+          and not state["ProblemType"]["TLUA"]
+          and not state["ProblemType"]["TLUB"]
+          and state["MatrixInstM"] == 16
+          and state["MatrixInstN"] == 16
+          and state["MatrixInstK"] == 128)
+      state["_ScaleFreeMXFP8Schedule"] = scaleFreeMXFP8Schedule
 
       # DepthU must be a multiple of numSubIterK * MIK * LSU, where numSubIterK is
       # the subtileShape K of the geometry picked below.
@@ -3924,7 +3943,7 @@ class Solution(collections.abc.Mapping):
         state["_DualPeriodMXFP8"] = False
         return
 
-      if dualPeriodMXFP8:
+      if dualPeriodMXFP8 or state.get("_ScaleFreeMXFP8Schedule", False):
         # Kernel.mainLoop splits each even MIWaveTile axis at the scale-LR
         # granularity (2 MFMA tiles), rounding the half upward.  An axis of
         # length 2 therefore stays whole; any larger supported even axis
@@ -3935,8 +3954,11 @@ class Solution(collections.abc.Mapping):
         numPartitionsN = 1 if miwtN <= 2 else 2
         if numPartitionsM * numPartitionsN < 2:
           reject(state, printRejectionReason,
-                 "dual-period MXFP8 requires at least two normalized partitions")
+                 ("dual-period MXFP8 requires at least two normalized partitions"
+                  if dualPeriodMXFP8 else
+                  "scale-free MXFP8 schedule requires at least two normalized partitions"))
           state["_DualPeriodMXFP8"] = False
+          state["_ScaleFreeMXFP8Schedule"] = False
           return
 
       state["_DualPeriodMXFP8"] = dualPeriodMXFP8

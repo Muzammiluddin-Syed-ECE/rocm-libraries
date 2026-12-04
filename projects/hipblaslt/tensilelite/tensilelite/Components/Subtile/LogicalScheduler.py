@@ -3977,14 +3977,13 @@ class LogicalScheduler:
             'A':  MFMATileRange(0, cfg.lrA.k, *part0['A']),
             'B':  MFMATileRange(0, cfg.lrB.k, *part0['B']),
         }
-        if cfg.hasScale and not cfg.prefetchNextPartition:
-            # Scales are left out of the partition-directed prefetch.  Data local
-            # reads are partition-granular, so the pre-loop's copies feed the
-            # first partition's MFMAs and are genuinely live.  Scale local reads
-            # are epoch-granular instead: every entry point re-reads the whole
-            # group set before consuming it -- the mainloop at its C0 head, and
-            # the NLL, NGLL and tail paths at theirs -- so a pre-loop copy would
-            # be overwritten before use on every path out of here.
+        if cfg.hasScale and (
+            not cfg.prefetchNextPartition or cfg.uniformPgrEpoch
+        ):
+            # Dual-period partition-prefetch kernels consume the initial scale
+            # operands in MFMA0 before C0 can refresh those VGPRs.  Seed that
+            # first epoch in the preloop.  Legacy single-period partition
+            # prefetch retains its existing entry-point reload behavior.
             lr_tiles['SA'] = MFMATileRange(0, cfg.lrSA.k, *part0['A'])
             lr_tiles['SB'] = MFMATileRange(0, cfg.lrSB.k, *part0['B'])
 

@@ -186,7 +186,7 @@ def test_dual_period_rejects_plr1(_gp_gfx950, gfx950_iim, assembler, capsys):
     sol, out = _derive(gfx950_iim, assembler, capsys, _MI_8WAVE, 128, 2, 1)
     assert sol.get("Valid") is False
     assert "dual-period MXFP8 requires PrefetchLocalRead=0" in out
-    assert sol.get("_DualPeriodMXFP8") is False
+    assert not sol.get("_DualPeriodMXFP8")
 
 
 def test_dual_period_rejects_single_partition_geometry(
@@ -196,6 +196,48 @@ def test_dual_period_rejects_single_partition_geometry(
     assert sol.get("Valid") is False
     assert "dual-period MXFP8 requires at least two normalized partitions" in out
     assert sol.get("_DualPeriodMXFP8") is False
+
+
+# ---------------------------------------------------------------------------
+# Experimental roofline control: remove MX operands but preserve the data-side
+# partition-directed schedule selected by the dual-period kernel.
+# ---------------------------------------------------------------------------
+def test_scale_free_fp8_control_preserves_du128_schedule_gate(
+        _gp_gfx950, gfx950_iim, assembler, capsys):
+    sol, out = _derive(
+        gfx950_iim,
+        assembler,
+        capsys,
+        _MI_8WAVE,
+        128,
+        2,
+        0,
+        ProblemType={"MXBlockA": 0, "MXBlockB": 0},
+    )
+    assert sol.get("Valid") is True, f"expected accept, rejected with: {out!r}"
+    assert not sol.get("_DualPeriodMXFP8")
+    assert sol.get("_ScaleFreeMXFP8Schedule") is True
+    assert sol["_DepthUA"] == 128 and sol["_DepthUB"] == 128
+    assert sol["_ScalePeriodUA"] == 128 and sol["_ScalePeriodUB"] == 128
+    assert sol["_ScaleReuseA"] == 1 and sol["_ScaleReuseB"] == 1
+    assert isSubtileMultiDU(sol) is False
+
+
+def test_scale_free_fp8_control_rejects_single_partition_geometry(
+        _gp_gfx950, gfx950_iim, assembler, capsys):
+    sol, out = _derive(
+        gfx950_iim,
+        assembler,
+        capsys,
+        _MI_SINGLE_PARTITION,
+        128,
+        2,
+        0,
+        ProblemType={"MXBlockA": 0, "MXBlockB": 0},
+    )
+    assert sol.get("Valid") is False
+    assert "scale-free MXFP8 schedule requires at least two normalized partitions" in out
+    assert sol.get("_ScaleFreeMXFP8Schedule") is False
 
 
 # ---------------------------------------------------------------------------
