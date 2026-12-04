@@ -5022,7 +5022,11 @@ class LogicalScheduler:
                 # StreamK store structure.  Default off (SK0 keeps proven no-lend).
                 _nolend = (not _sk) and not _collapse and not _env.get("SK0_FORCE_LEND")
                 self._distFoldValley = (not _collapse) and (not _sk or bool(_env.get("SK3_VALLEY", "1")))
-                self._distFoldWeave  = (not _collapse) and (not _sk or bool(_env.get("SK3_WEAVE")))
+                # Terminal-MFMA weave is OFF by default for ALL paths (StreamK and non-StreamK): the
+                # distributed weave is net-negative under the fold (hides store latency that is <2% at
+                # the large shapes, at an occupancy cost) -- ship the monolithic coalesced fold.
+                # Opt-in via SK3_WEAVE only (experimental).
+                self._distFoldWeave  = (not _collapse) and bool(_env.get("SK3_WEAVE"))
                 self._distFoldActive = _nolend   # legacy alias == no-lend selector
                 # Every physical register backing an A/B/MXSA/MXSB operand or scale tile. The woven
                 # terminal MFMAs read loop-invariant scale tiles (MXSA/MXSB) that live INSIDE this
