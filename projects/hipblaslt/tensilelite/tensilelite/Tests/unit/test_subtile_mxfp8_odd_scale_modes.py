@@ -631,7 +631,10 @@ def test_modtile_mode_selection(monkeypatch):
     finally:
         SSE.resetModTileWithdrawn()
     assert SSE.requestedOddScaleMode(kw, 0) == "modtile"
-    assert SSE.requestedOddScaleMode(k((5, 4), (2, 2), dest="s"), 0) == "perm"   # not the bf16 store
+    # destinations: bf16, half and float32 stores address the mod tile; any other continues with "perm"
+    for dest, mode in (("b", "modtile"), ("h", "modtile"), ("s", "modtile"), ("F8", "perm"), ("d", "perm")):
+        assert SSE.requestedOddScaleMode(k((5, 4), (2, 2), dest=dest), 0) == mode, dest
+    assert SSE.modTileDim(k((5, 4), (2, 2), dest="s"), 0) == (2, 5)
     kp = k((5, 4), (2, 2))
     kp["PrefetchAcrossPersistent"] = 1
     assert SSE.requestedOddScaleMode(kp, 0) == "perm" and SSE.modTileDim(kp, 0) is None
@@ -795,6 +798,36 @@ def test_withdrawn_modtile_continues_with_perm(_gp_gfx950, gfx950_iim, assembler
     src = e(part, "modtile", **_DU256)
     assert src == e(part, "perm", **_DU256)
     assert "odd scale mode perm not supported for this schedule" in src and "v_perm_b32" not in src
+
+
+def _problem_type(dest):
+    return {"OperationType": "GEMM", "DataType": "F8", "DestDataType": dest, "ComputeDataType": "s",
+            "HighPrecisionAccumulate": True, "TransposeA": True, "TransposeB": False, "UseBeta": True,
+            "Batched": True, "StridedBatched": True, "MXBlockA": 32, "MXBlockB": 32}
+
+
+@pytest.mark.parametrize("dest", ["s", "h"])
+def test_modtile_other_destinations(_gp_gfx950, gfx950_iim, assembler, monkeypatch, dest):
+    """float32 and half destinations take the "modtile" ownership like bf16 (same loop, their own store)."""
+    e = lambda mi, mode=None, **over: _emit_with(monkeypatch, gfx950_iim, assembler, mi, mode, None, **over)
+    pt = _problem_type(dest)
+    for mi, tcs in ((_ODD_M5_2W, ["MXSA"]), ([16, 16, 128, 1, 1, 4, 5, 2, 2], ["MXSB"]), (_BOTH_ODD_2W, ["MXSA", "MXSB"])):
+        src = e(mi, "modtile", ProblemType=pt)
+        assert src != e(mi, None, ProblemType=pt) and src != e(mi, "perm", ProblemType=pt)
+        body = _regions(src)["MAINLOOP_C0"]
+        for tc in tcs:
+            reads = re.findall(r"ds_read_b32 (v\d+), (v\d+) offset:(\d+)\s*// scale%s\[(group\d|modtile)," % tc, body)
+            assert [r[3] for r in reads] == ["group0", "group1", "modtile"], reads
+            assert len(re.findall(r"v_perm_b32 .*// scale%s\[modtile\]" % tc, body)) == 1
+        assert "start-parity byte fix-up" not in src and "not supported for this schedule" not in src
+        # the global read follows the ownership ...
+        assert ("A: mod tile strip" in src) == ("MXSA" in tcs) and ("B: mod tile strip" in src) == ("MXSB" in tcs)
+        if "MXSA" in tcs and dest == "s":
+            # ... and the float32 element stores of the last M slot are moved onto the wave's mod tile and back
+            assert src.count("address of the wave's mod tile") == src.count("back to the pair part's address") > 0
+    # the loop is the bf16 kernel's: same scale reads and fix-ups
+    fix = lambda text: re.findall(r"// (scaleMXS[AB]\[(?:group\d|modtile)[^\n]*)", _regions(text)["MAINLOOP_C0"])
+    assert fix(e(_BOTH_ODD_2W, "modtile", ProblemType=pt)) == fix(e(_BOTH_ODD_2W, "modtile"))
 
 
 def test_modtile_single_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):

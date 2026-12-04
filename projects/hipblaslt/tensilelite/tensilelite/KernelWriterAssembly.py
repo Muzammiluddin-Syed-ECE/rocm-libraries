@@ -22791,7 +22791,9 @@ class KernelWriterAssembly(KernelWriter):
   # The element stores and loads that address a slot as coord0-based register
   # plus that static offset go through the two wrappers below, which move the
   # address register by the per-wave distance for a mod-tile element and move
-  # it back afterwards.  (The bf16 single-tile store builds its own address.)
+  # it back afterwards: the float32 destination's stores, the loads of C and
+  # the Stream-K partials.  (The single-tile store of the 16-bit destinations
+  # builds its own address.)
   ##############################################################################
   #
   # That distance, (W-1)*(n-1) - w*(n-2) tiles, depends only on the wave.  A

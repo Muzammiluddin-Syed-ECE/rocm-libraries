@@ -63,10 +63,10 @@ from ...Common import isMxf4SubtilePath
 #            w own the second half of the shared group).  The ownership is
 #            realised in the global read (which rows a strip fetches), in the
 #            store addresses and in the edge guards; the LDS layout, the data
-#            local reads and the schedule are unchanged.  Kernels with a
-#            bf16 destination only.  A dimension "modtile" cannot serve
-#            (one wave, another destination, a schedule that reads its scales
-#            in pieces) continues with "perm", and with "pertile" where
+#            local reads and the schedule are unchanged.  Destinations
+#            bf16, half and float32 (the stores verified with it).  A
+#            dimension "modtile" cannot serve (one wave, a schedule that
+#            reads its scales in pieces) continues with "perm", and with "pertile" where
 #            "perm" cannot serve it either; a one-tile dimension gets the
 #            one-tile "perm" variant unless its own switch is set.
 #
@@ -141,6 +141,11 @@ def _oddScaleModeSetting(env: str, allowed, dim: int):
   return mode
 
 
+def _modTileDestination(destDataType) -> bool:
+  """Destination types whose store paths address a wave's mod tile (and are verified with it)."""
+  return destDataType.isBFloat16() or destDataType.isHalf() or destDataType.isSingle()
+
+
 def requestedOddScaleMode(kernel, dim: int) -> str:
   """Mode requested for an odd MIWaveTile dimension (0 = M/A, 1 = N/B).
 
@@ -151,7 +156,8 @@ def requestedOddScaleMode(kernel, dim: int) -> str:
   Fallback chain of a dimension that asked for "modtile":
     3 or more tiles: "modtile" -> "perm" -> "pertile".  "perm" takes over
       wherever "modtile" is refused here (single-wave dimension, destination
-      not bf16, PrefetchAcrossPersistent) or withdrawn by the schedule;
+      other than bf16 / half / float32, PrefetchAcrossPersistent) or
+      withdrawn by the schedule;
       "perm" keeps its own schedule-dependent fallback to "pertile".
     one tile: the one-tile "perm" variant, unless the one-tile switch is set
       (an explicit one-tile setting always wins).
@@ -176,15 +182,19 @@ def requestedOddScaleMode(kernel, dim: int) -> str:
     return "pertile"      # the per-NLL prefetch injection is not duplicated per body
   if mode == "modtile":
     # Needs several waves in the dimension (the mod tiles are what the waves
-    # share) and the bf16 store, whose last odd tile already goes through
-    # the single-tile path.  A schedule that cannot serve the mode is only
+    # share) and a store that addresses the mod tile: the 16-bit destinations
+    # (bf16, half) store the last odd tile through the single-tile path, which
+    # builds the mod tile's address itself; the element stores of the float32
+    # destination, and every load of C, bias and ScaleAlphaVec, go through
+    # KernelWriterAssembly.addStore / readInput, which move the address onto
+    # the mod tile.  A schedule that cannot serve the mode is only
     # known after the global-read setup is emitted; the kernel is then
     # generated again with the dimension withdrawn (OddScaleModeWithdrawn).
     # Either way the dimension continues with "perm", the other scheme with
     # aligned reads.
     pt = kernel["ProblemType"]
     if int(kernel["MIWaveGroup"][dim]) < 2 or waveTiles < 3 \
-        or not pt["DestDataType"].isBFloat16() or kernel.get("PrefetchAcrossPersistent"):
+        or not _modTileDestination(pt["DestDataType"]) or kernel.get("PrefetchAcrossPersistent"):
       return "perm"
     if _modTileWithdrawn[0] is kernel and dim in _modTileWithdrawn[1]:
       return "perm"       # the schedule cannot serve "modtile" on this dimension

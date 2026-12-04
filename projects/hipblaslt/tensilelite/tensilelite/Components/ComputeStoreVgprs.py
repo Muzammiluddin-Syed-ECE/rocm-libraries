@@ -237,7 +237,8 @@ class ComputeStoreVgprsMFMA(ComputeStoreVgprs):
                 waveBlockRows = MIBShape0 * kernel["MIWaveTile"][0]
             if modTileDim(kernel, 0) is not None:
                 # "modtile" ownership: a wave's pair part starts at tile wave*(n-1);
-                # its mod tile is addressed separately by the single-tile store.
+                # its mod tile is addressed separately (the single-tile store of the
+                # 16-bit destinations, KernelWriterAssembly.addStore / readInput otherwise).
                 waveBlockRows = MIBShape0 * (kernel["MIWaveTile"][0] - 1)
             module.add(vectorStaticMultiply(vgpr(tmpVgpr0), vgpr(tmpVgpr0), waveBlockRows, tmpSgprInfo, "wave coordination offset 0"))
 
