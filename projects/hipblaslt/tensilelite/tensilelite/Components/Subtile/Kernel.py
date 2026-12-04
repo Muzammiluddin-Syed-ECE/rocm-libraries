@@ -1487,6 +1487,24 @@ def mainLoop(writer, kernel):
       mnN = max(1, int(lrSBGran.mn) if lrSBGran else 1)
       forcedPartition = (MFMASchedulerConfig._even_split_size(M, mnM),
                          MFMASchedulerConfig._even_split_size(N, mnN))
+      # The half-disjoint halves are the first / last P/2 partitions in
+      # traversal order.  Use m-major when it brings the first half strictly
+      # closer to half the MFMAs (an uneven M split with an even N split);
+      # ties keep n-major.
+      sizesM = MFMASchedulerConfig._normalize_partition_sizes(
+          forcedPartition[0], M, 'M',
+          max(1, int(lrAGran.mn), mnM))
+      sizesN = MFMASchedulerConfig._normalize_partition_sizes(
+          forcedPartition[1], N, 'N',
+          max(1, int(lrBGran.mn), mnN))
+      numP = len(sizesM) * len(sizesN)
+      def _firstHalfMfmas(order):
+        coords = [(pi // len(sizesN), pi % len(sizesN)) if order == "n-major"
+                  else (pi % len(sizesM), pi // len(sizesM)) for pi in range(numP)]
+        return sum(sizesM[a] * sizesN[b] for a, b in coords[:numP // 2])
+      if numP > 1 and (abs(2 * _firstHalfMfmas("m-major") - M * N)
+                       < abs(2 * _firstHalfMfmas("n-major") - M * N)):
+        schedulerPartitionOrder = "m-major"
 
   # A wave group stacked along one axis splits each atom on that axis over
   # several cooperative buffer loads.  Uniform epoch cohorts count those loads.
