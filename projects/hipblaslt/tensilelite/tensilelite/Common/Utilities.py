@@ -101,6 +101,44 @@ def isMxf4SubtilePath(kernel) -> bool:
         return False
 
 
+def isMxf4SubtileStoreBatch4Eligible(kernel) -> bool:
+    """Structural eligibility for the floor-4 'coalesce-ready' store-batch layout.
+
+    This is the arch/type/tile scope where holding two M-adjacent store pairs
+    co-resident in one fused-store batch is meaningful: the gfx950 MXF4->bf16
+    subtile MT256x256 MI16 path with MIWaveTile[0] >= 4. Does NOT consult the
+    SubtileStoreBatch4 opt-in parameter -- Naming asks this to decide whether the
+    key belongs in the kernel name at all (mirrors how DPPStoreFold is named),
+    so default-off kernels stay byte-identical. Tolerant of partially-built
+    state, like isMxf4SubtilePath.
+    """
+    try:
+        if not isMxf4SubtilePath(kernel):
+            return False
+        isa = tuple(kernel.get("ISA", ()) or ())
+        miwt = kernel.get("MIWaveTile", [0, 0]) or [0, 0]
+        mt = (kernel.get("MacroTile0"), kernel.get("MacroTile1"))
+        # The large fold-eligible tiles dev selects across the F4BS shape range.
+        # Each is validated for weave fit (<=256 VGPR) + numerics independently.
+        _tiles = {(256, 256), (256, 320), (320, 256), (256, 288), (256, 192), (128, 448)}
+        return (isa[:2] == (9, 5)
+                and kernel.get("MatrixInstM") == 16
+                and len(miwt) >= 1 and miwt[0] >= 4
+                and mt in _tiles)
+    except (KeyError, TypeError, AttributeError, IndexError):
+        return False
+
+
+def isMxf4SubtileStoreBatch4Path(kernel) -> bool:
+    """Active gate for the floor-4 store-batch register layout: the structural
+    eligibility AND the SubtileStoreBatch4 opt-in parameter. Everything that
+    changes register allocation (batch floor-to-4, dead-K=0 operand lend,
+    weave scale-span reservation / lend-after-ValuC ordering) is guarded by
+    this, so the parameter defaulting False leaves all other kernels unchanged.
+    """
+    return isMxf4SubtileStoreBatch4Eligible(kernel) and bool(kernel.get("SubtileStoreBatch4"))
+
+
 def isSubtileSwizzledTensor(kernel) -> bool:
     """Scope gate for the subtile global read of a host-swizzled A or B.
 

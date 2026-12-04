@@ -99,7 +99,7 @@ from .CustomKernels import isCustomKernelConfig, getCustomKernelFilepath, getCus
 from .Common import roundUp, log2, ceilDivide, choose_multiplier, wmmaV3InputVgprLayout, clusterEnabled, isPow2, persistentSpatialCluster, plsinBlockSchedTile
 from .OccupancyMeasure import compute_occupancy_from_asm_source, _arch_caps_for_kernel
 from rocisa.instruction import ECvtF16toF32, ECvtF32toF16, ECvtPkFP8toF32
-from .Common import print2, printExit, printWarning, INDEX_CHARS, DebugConfig, DataDirection, isSubtileMultiDU, plsinBlockSchedTile, isMxf4SubtilePath, isSubtileSwizzledTensor
+from .Common import print2, printExit, printWarning, INDEX_CHARS, DebugConfig, DataDirection, isSubtileMultiDU, plsinBlockSchedTile, isMxf4SubtilePath, isMxf4SubtileStoreBatch4Path, isSubtileSwizzledTensor
 from .Components.NonTemporal import decodeNonTemporal, forceCoherentNonTemporal, tdmCacheModifiers
 from .Common.DataType import DataType
 from .Common.ScaleAlphaVec import scaleAlphaSupportsDeviceScalar
@@ -16638,14 +16638,24 @@ class KernelWriterAssembly(KernelWriter):
           for _idx in _vt.regList.indices:
             _protected.add(_idx)
     lentVgprs = []
-    for _base, _size in (self.states.subtileFusedLendVgprs or []):
-      if any((_base + _k) in _protected for _k in range(_size)):
-        continue
-      try:
-        self.vgprPool.addFromCheckOut(_base)
-        lentVgprs.append(_base)
-      except Exception:
-        pass
+    _weaveScaleReserved = []
+    _foldActive = isMxf4SubtileStoreBatch4Path(kernel)
+    def _doOperandLend():
+      for _base, _size in (self.states.subtileFusedLendVgprs or []):
+        if any((_base + _k) in _protected for _k in range(_size)):
+          continue
+        try:
+          self.vgprPool.addFromCheckOut(_base)
+          lentVgprs.append(_base)
+        except Exception:
+          pass
+    # SubtileStoreBatch4 (_foldActive): defer the lend until AFTER the ValuC checkout
+    # below, so ValuC anchors HIGH above the live (woven) operands and the floor-4 batch's
+    # cvt/store temps reuse the LOW dead holes. Lending before ValuC -- the default for
+    # every other kernel -- would let per-element staging alias the live operands and
+    # collapse the store/MFMA overlap. Off-path this is byte-identical to the old loop.
+    if not _foldActive:
+      _doOperandLend()
 
     # --- establish store prerequisites (normally done by endSummation) ---
     self.states.serializedStore = True
@@ -16663,6 +16673,22 @@ class KernelWriterAssembly(KernelWriter):
     fusedStartVgprValu = self.vgprPool.checkOutAligned(1, 4, tag="fusedStore_startVgprValu")
     self.states.c.startVgprValu = fusedStartVgprValu
     module.add(RegSet("v", "vgprValuC", fusedStartVgprValu))
+
+    if _foldActive:
+      # Lend the dead K=0 holes now (AFTER ValuC anchored high) so the floor-4 batch's
+      # cvt/store temps reuse them without aliasing the live woven operands.
+      _doOperandLend()
+      # Withhold the operand/scale span from the store pool: a "dead" K=0 hole may
+      # physically hold a live last-K MXSA/MXSB scale a relocated MFMA still reads. If
+      # left Available, per-element acc-staging first-fits onto it and an accvgpr_read
+      # overwrites the scale -> garbage scale -> +Inf -> bf16 NaN. Reserve every such
+      # Available reg; released before the lent-tile reclaim below.
+      _osr = getattr(self.states, "subtileFoldOperandScaleRegs", set()) or set()
+      _vpool = self.vgprPool.getPool()
+      for _r in sorted(_osr):
+        if _r < len(_vpool) and _vpool[_r].status == RegisterPool.Status.Available:
+          self.vgprPool.remove(_r, 1, "weaveScaleLive")
+          _weaveScaleReserved.append(_r)
 
     # --- NonEdge guard SGPRs (normally allocated at post-loop L5159-5165, after
     # mainLoop). Allocate them NLL-locally from the drain-era pool and undefine
@@ -17025,6 +17051,10 @@ class KernelWriterAssembly(KernelWriter):
     # exactly what the subsequently-emitted PLAIN NLL / post-loop expect.
     for _name in reversed(lentSgprs):
       self.removeSgprVarFromPool(_name)
+    # Release the operand/scale-span reservation (SubtileStoreBatch4) before reclaiming
+    # the lent tiles, so the pool returns to its exact original state.
+    for _r in reversed(_weaveScaleReserved):
+      self.vgprPool.add(_r, 1, "weaveScaleLive")
     # Reclaim the lent input VGPR tiles (mark in-use again) so the PLAIN NLL arm and
     # the end-of-kernel deallocVgprTiles observe the exact original pool state.
     for _base in reversed(lentVgprs):
@@ -19655,7 +19685,12 @@ class KernelWriterAssembly(KernelWriter):
         # and the kernel fails to assemble.
         permForRing = plsinStorePermlane16Active(kernel, True if self.states.subtileFusedFullTileStore else None)
         if (kernel.get("UseSubtileImpl")
-            and plsinBlockSchedTile(kernel) and permForRing):
+            and plsinBlockSchedTile(kernel) and permForRing
+            and not isMxf4SubtileStoreBatch4Path(kernel)):
+          # SubtileStoreBatch4 (register recovery 4A): skip the 2nd pack quad (ring). The
+          # floor-4 batch's pairs pack through the single cvt quad serialized by the WAR
+          # fence, saving the +4 ring registers that otherwise push the full-feature weave
+          # kernel over the 256 cap (see the register-budget note above).
           pairQuads = 2
         cvtAlign    = 2 if kernel.get("UseSubtileImpl") else 1
         cvtVgpr = self.vgprPool.checkOutAligned(numCvtVgprs, cvtAlign, tag="globalWriteElements_cvtVgpr")
@@ -20027,6 +20062,21 @@ class KernelWriterAssembly(KernelWriter):
       self.sgprPool.setOccupancyLimit(self.states.regCaps["MaxSgpr"], self.states.regCaps["PhysicalMaxSgpr"] // occupancy)
     return maxVgprs, occupancy
 
+  @staticmethod
+  def _coalesceBatchFloorMult4(numElementsPerBatch, numElements):
+    """Floor a fused-store batch to a multiple of 4 (>=4).
+
+    The 'coalesce-ready' layout holds four M-adjacent blocks (two M-pairs) that must
+    ALL co-reside in one store batch; a batch that is not a multiple of 4 strands the
+    trailing <4 remainder. Returns the minimum group (min(numElements, 4)) when below
+    one full group, else the batch aligned DOWN to the nearest multiple of 4. Aligning
+    down never raises VGPR pressure, so it cannot overflow. Pure helper for
+    refineOccupancy (gated by isMxf4SubtileStoreBatch4Path).
+    """
+    if numElementsPerBatch < 4:
+      return min(numElements, 4)
+    return (numElementsPerBatch // 4) * 4
+
   def refineOccupancy(self, kernel, atomic, element, actPCMaxTempSgpr, \
                       gwvw, maxVgprs, ss, beta=False, edge=False):
     # Get estimated numVgprAvailable
@@ -20092,6 +20142,20 @@ class KernelWriterAssembly(KernelWriter):
     #     "WARNING" if ss.cfg.numElementsPerBatchLimitedBySgprs < numElementsPerBatch else "okay")
     if ss.cfg.numElementsPerBatchLimitedBySgprs < numElementsPerBatch:
       numElementsPerBatch = ss.cfg.numElementsPerBatchLimitedBySgprs
+
+    # SubtileStoreBatch4: hold two M-adjacent bf16 store pairs (four blocks) co-resident
+    # in one fused-store batch -- the register layout a store coalesce/weave needs -- by
+    # flooring the batch to a multiple of 4 (>=4). Issued as two plain dwordx4 stores (no
+    # DPP blend). Gated to the gfx950 MXF4 subtile MT256x256 full-tile fused store (see
+    # isMxf4SubtileStoreBatch4Path; subtileFusedFullTileStore is True only here). Flooring
+    # runs before the 16-bit even-halving / MIWT[0] align below, which leave 4 intact
+    # (int(4/2)*2==4, and 4 < MIWaveTile[0]==8 skips the align). Aligning down never raises
+    # VGPR pressure, so it cannot overflow.
+    import os as _osFl
+    if (isMxf4SubtileStoreBatch4Path(kernel)
+            and getattr(self.states, "subtileFusedFullTileStore", False)
+            and not _osFl.environ.get("SB4_NOFLOOR")):
+      numElementsPerBatch = self._coalesceBatchFloorMult4(numElementsPerBatch, len(element))
 
     # TODO: Which of DataType or DestDataType is in a better sense? 0114: Check Using DestDataType + HSS
     destType = kernel["ProblemType"]["DestDataType"]

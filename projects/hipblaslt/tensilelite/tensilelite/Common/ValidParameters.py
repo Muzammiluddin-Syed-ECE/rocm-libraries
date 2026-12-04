@@ -599,6 +599,11 @@ validParameters = { # we need to make sure this matches develop
     # When True, uses a subtile scheduling strategy with DTL global reads and
     # an optimized storeD path. Automatically forced False on non-gfx950.
     "UseSubtileImpl": [False, True],
+    # gfx950 MXF4->bf16 subtile MT256x256: floor the fused-store batch to 4 so two
+    # M-adjacent bf16 store pairs are held co-resident (the register layout a store
+    # coalesce/weave needs), issued as two plain dwordx4 stores (no DPP blend).
+    # Opt-in; inert on every other path. See isMxf4SubtileStoreBatch4Path.
+    "SubtileStoreBatch4": [False, True],
     # Load options:
     # (GRO = Global Read Offset)
     # BufferLoad=0:

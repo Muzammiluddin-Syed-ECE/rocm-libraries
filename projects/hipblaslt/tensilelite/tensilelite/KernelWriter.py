@@ -511,6 +511,7 @@ class StateValues:
   subtileHoistedWriteIndices: Optional[dict] = None  # coord VGPRs hoisted from NGLL
   subtileRecomputeCoords: bool           = False   # recompute store coords INTO existing (hoisted) VGPRs (numIter<PGR)
   subtileFusedLendVgprs: Optional[list]  = None    # [(base,size)] VGPRs lent to the fused store
+  subtileFoldOperandScaleRegs: set       = field(default_factory=set)  # operand/scale span withheld from the floor-4 store pool (scale-clobber guard)
   subtileStoreStages: int                = 0       # PLSIN staged store: compute partitions to stage across
   subtileStoreStagesM: int               = 1       # of those, how many split M (1 = N-only split)
   subtileStoreTt1PerStage: int           = 0       # element-space N groups per stage (0 = not staging)

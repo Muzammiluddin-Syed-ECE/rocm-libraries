@@ -184,6 +184,7 @@ def getRequiredParametersMin() -> set:
         'MinGRIncPerMfma',
         'UsePLRPack',
         'UseSubtileImpl',
+        'SubtileStoreBatch4',
         'ClusterDim',
         'ClusterAIDMapping',
     })

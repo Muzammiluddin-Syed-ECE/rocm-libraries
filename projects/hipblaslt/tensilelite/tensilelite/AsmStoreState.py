@@ -22,7 +22,7 @@
 
 from .ExecutionPolicy import isPersistent
 from .AsmAddressCalculation import AddrCalculation
-from .Common import DataDirection, isSubtileMultiDU
+from .Common import DataDirection, isSubtileMultiDU, isMxf4SubtileStoreBatch4Path
 from .Common.DataType import DataType
 
 from math import ceil, trunc, modf
@@ -880,7 +880,21 @@ class StoreState:
                     alignment = self.cfg.numVgprPerValuC * self.cfg.gwvw
                     #print(self.cfg.numVgprPerValuC, self.cfg.gwvw)
                     #exit(1)
-                    sumIdx    = kw.vgprPool.checkOutAligned(self.cfg.numVgprPerValuC*self.cfg.gwvw, alignment, "vgprValuC") // self.cfg.numVgprPerValuC
+                    # SubtileStoreBatch4 (register recovery 4B): the floor-4 fused-store batch
+                    # holds two M-pairs (elements 0,1 = pair 1; 2,3 = pair 2). Alias pair 2's
+                    # accumulator windows onto pair 1's -- dead after pair 1's pack+store under
+                    # the weave -- instead of checking out fresh windows, saving 8 VGPRs. Gated
+                    # to the full-tile fused store WITH the weave active (subtileFoldOperandScaleRegs
+                    # non-empty); the weave's per-pair accvgpr-read ordering is what makes the
+                    # alias safe (pair 1 is fully stored before pair 2's accumulators land).
+                    if (elementIdx >= 2 and len(self.elementSumIdx) >= 2
+                            and len(batchElements) == 4
+                            and isMxf4SubtileStoreBatch4Path(kernel)
+                            and getattr(kw.states, "subtileFusedFullTileStore", False)
+                            and bool(getattr(kw.states, "subtileFoldOperandScaleRegs", None))):
+                        sumIdx = self.elementSumIdx[elementIdx - 2]
+                    else:
+                        sumIdx    = kw.vgprPool.checkOutAligned(self.cfg.numVgprPerValuC*self.cfg.gwvw, alignment, "vgprValuC") // self.cfg.numVgprPerValuC
                 else:
                     sumIdx = kw.states.c.startVgprValu + vc0 + d0*kernel["VectorWidthA"] + vc1*kernel["ThreadTile0"] + d1*kernel["VectorWidthA"]*kernel["ThreadTile0"]
             self.elementSumIdx.append(sumIdx) # sumIdx is an element idx, need to div/2 for half
@@ -1136,7 +1150,13 @@ class StoreState:
             return # early exit; currently only serializedStore==True checks out C-tile from register pool
 
         if len(self.elementSumIdx) > 0 and self.lsu == 1:
+            _seenSumIdx = set()
             for i in self.elementSumIdx:
+                # SubtileStoreBatch4 4B aliases two elements onto one window; free each
+                # distinct base exactly once (harmless no-op when all are unique).
+                if i in _seenSumIdx:
+                    continue
+                _seenSumIdx.add(i)
                 self.kernelWriter.vgprPool.checkIn(i * self.cfg.numVgprPerValuC)
                 # print("checked in vgpr %u"%i)
             self.elementSumIdx = []

@@ -26,7 +26,7 @@ from functools import lru_cache
 
 from ..Common.Constants import MAX_FILENAME_LENGTH
 from ..Common.RequiredParameters import getRequiredParametersMin, getRequiredParametersFull
-from ..Common.Utilities import isMxf4SubtilePath, plsinDataTypes, printWarning
+from ..Common.Utilities import isMxf4SubtilePath, isMxf4SubtileStoreBatch4Eligible, plsinDataTypes, printWarning
 from ..Common.ValidParameters import parseStinkyTofuRegisterAllocation
 
 from .Problem import ProblemType
@@ -259,6 +259,16 @@ def _getName(state, requiredParameters: frozenset, splitGSU: bool, ignoreInterna
                       and plsinDataTypes(state))
     if not isMxf4SubtilePath(state) and not plsinReachable:
       requiredParametersTemp.discard("PostLoopStoreInNll")
+
+    # SubtileStoreBatch4 only changes codegen (register allocation) when it is ON on
+    # the gfx950 MXF4 subtile MT256x256 path; naming it unconditionally would append
+    # SubtileStoreBatch40 to every kernel and change its name hash. Keep the token
+    # only where it is both eligible and enabled, so default-off kernels are
+    # byte-identical (mirrors the PostLoopStoreInNll handling above).
+    if state.get("SubtileStoreBatch4", False) and isMxf4SubtileStoreBatch4Eligible(state):
+      requiredParametersTemp.add("SubtileStoreBatch4")
+    else:
+      requiredParametersTemp.discard("SubtileStoreBatch4")
 
     if ignoreInternalArgs:
       # In split mode, GSU>1 and auto GSU use the distinct GSUM kernel name.

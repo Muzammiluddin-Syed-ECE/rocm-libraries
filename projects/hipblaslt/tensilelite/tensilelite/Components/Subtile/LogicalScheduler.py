@@ -45,7 +45,7 @@ from rocisa.instruction import Instruction, SAddCU32, SSubBU32, SCSelectB32, SCS
     MFMAInstruction, MXMFMAInstruction, VCvtPkF32toBF16, VCvtPkF32toFP16
 
 from ...Common.GlobalParameters import globalParameters
-from ...Common import isMxf4SubtilePath, plsinBlockSchedTile
+from ...Common import isMxf4SubtilePath, isMxf4SubtileStoreBatch4Path, plsinBlockSchedTile
 
 
 # ds_load_b128 reads 4 contiguous VGPRs.
@@ -4875,6 +4875,24 @@ class LogicalScheduler:
             if self.config.numSubIterK >= 2 and has_ab_holes:
                 return {}, self._operandLendVgprs(dead_ids)
             return None, self._operandLendVgprs(None)
+        # SubtileStoreBatch4: MT256x256 is a "small tile" (no lend) by default, but the
+        # floor-4 fused-store batch holds two M-adjacent pairs co-resident and needs the
+        # dead K=0 A/B operand holes to fit. Keep the weave ({}) -- the register recovery
+        # (pack-ring removed in 4A, 2nd-pair accumulator window aliased onto the 1st pair's
+        # dead window in 4B) frees the headroom the weave's operand/scale hold needs. The
+        # per-pair accvgpr-read ordering under the weave is what makes the 4B alias safe
+        # (pair-1 is fully stored before pair-2's accumulators land). Single-K tiles with
+        # no A/B holes fall back to no-weave + full lend.
+        if isMxf4SubtileStoreBatch4Path(kernel):
+            dead_ids = self._deadOperandTileIds(unroll_iter)
+            if self.config.numSubIterK >= 2 and (dead_ids.get("A") or dead_ids.get("B")):
+                return {}, self._operandLendVgprs(dead_ids)
+            return None, self._operandLendVgprs(None)
+        import os as _osNW
+        if _osNW.environ.get("SB4_NOWEAVE"):
+            # Test toggle: force the weave OFF (None) for the small-tile path (MT256x256)
+            # to measure develop's existing default weave ({}) vs no-weave.
+            return None, []
         return {}, []
 
     def _plsinStagedStoreCount(self, weaveGroups, lendTiles, storeCfg=None):
@@ -5038,6 +5056,28 @@ class LogicalScheduler:
             (storeCfg if storeCfg is not None else self.config).numPartitionsM \
             if stagedStores else 1
         writer.states.subtileFusedLendVgprs = lendTiles
+        # SubtileStoreBatch4: when the floor-4 store borrows the dead K=0 holes, some of
+        # those holes physically carry the live last-K MXSA/MXSB scale tiles (the loop
+        # ping-pongs operand/scale registers across K). Publish the full operand/scale
+        # span so buildSubtileFusedStore can withhold it from the store pool -- otherwise
+        # the per-element acc-staging first-fits onto a scale register and corrupts it
+        # (garbage scale -> NaN). Only meaningful while a lend is active.
+        # Only needed when the weave (weaveGroups is not None) actually relocates a
+        # terminal MFMA into the store -- that is the only consumer that reads the loop
+        # scales during the epilogue. The foundation (floor-4, no weave) sets weaveGroups
+        # None, so _osr stays empty and no regs are withheld (keeps the budget tight).
+        # Reserve ONLY the MXSA/MXSB scale tiles, not the full A/B operand span: the
+        # last-K scales physically live in reused dead K=0 holes that the tile-id liveness
+        # marks dead (so store staging can first-fit onto them -> clobber -> NaN), whereas
+        # the A/B operands are already tracked live by that liveness and are not handed to
+        # the store pool. Reserving the full span (~68 regs here) is needlessly conservative
+        # and overflows; scales-only frees the headroom the weave needs. (Numerics-gated.)
+        _osr = set()
+        if lendTiles and weaveGroups is not None and isMxf4SubtileStoreBatch4Path(kernel):
+            for _b, _s in (self._operandLendVgprs({"SA": None, "SB": None,
+                                                   "A": set(), "B": set()}) or []):
+                _osr.update(range(_b, _b + _s))
+        writer.states.subtileFoldOperandScaleRegs = _osr
         savedGroups = writer.states.subtileWeaveMfmaGroups
         savedMaster = writer.states.subtileWeaveMfmaGroupsMaster
         savedCaptures = writer.states.subtileWeaveCaptureInstances
