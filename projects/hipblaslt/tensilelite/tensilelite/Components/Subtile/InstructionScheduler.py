@@ -350,7 +350,7 @@ _MXFP8_MAX_DTL_RUN = 5
 # is three loop-control instructions plus the C0 entry wait.  The write
 # itself issues after the target MFMA, so the earliest shadow is one less
 # than the remaining retain distance.
-_SCALE_SOURCE_WAR_MFMA_GAP = 9
+_SCALE_SOURCE_WAR_MFMA_GAP = 1  # EXPERIMENT war9-repro: ordering only, no retain window (was 9)
 _LOOP_CONTROL_INSTRUCTIONS = 3
 _SOURCE_WAR_LOOP_EDGE = _LOOP_CONTROL_INSTRUCTIONS + 1
 
