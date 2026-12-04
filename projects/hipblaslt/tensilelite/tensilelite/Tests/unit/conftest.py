@@ -36,6 +36,20 @@ def _isolate_rocisa_state():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _no_odd_scale_mode_switches(monkeypatch):
+    """Start every unit test with the odd MIWaveTile scale-scheme switches unset.
+
+    The switches are generator-internal environment variables that change the code of
+    every mxfp8 subtile kernel with an odd MIWaveTile (SubtileScaleEmit.oddScaleScheme).
+    A value exported in the caller's shell would otherwise reach each test that generates
+    such a kernel and expects the default. A test that wants a scheme sets it itself.
+    """
+    from tensilelite.Components.Subtile.SubtileScaleEmit import ODD_SCALE_MODE_ENV, ODD_SCALE_ONE_TILE_MODE_ENV
+    monkeypatch.delenv(ODD_SCALE_MODE_ENV, raising=False)
+    monkeypatch.delenv(ODD_SCALE_ONE_TILE_MODE_ENV, raising=False)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _single_threaded_parallel_map():
     """Run the unit tests' ``ParallelMap``/``ParallelMap2`` calls in-process.

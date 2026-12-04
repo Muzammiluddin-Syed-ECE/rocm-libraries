@@ -60,6 +60,7 @@ from .Components.CustomSchedule import customMainLoopSchedule
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
+from .Components.Subtile.SubtileScaleEmit import oddScaleSchemes
 from .Components.DecouplePGR import decouplePGRBlocks, decoupledSingleBuffered, dcpLdsSide, dcpLateFillIncrements
 from .Components.DecouplePGR import tdmWaveIssueOrder, decoupledThickGateRelaxation, dcpThickGateFromTokenPasses, dcpThickGateUncoveredSites, dcpIsFillLabel, DCP_TENSORCNT_RE, DCP_THICK_GATE_TEXT, DCP_THICK_GATE_TOKENS
 from .Components.TDMFuse import tdmWavePartition
@@ -543,10 +544,16 @@ class StateValues:
   subtileHoistedAddrBlockN: int          = -1
   subtileHoistedAddrArm: int             = -1
   subtileStoreArmId: int                 = 0       # bumped per StoreState (store arm)
+  # Scale scheme per dimension (M/A, N/B) of an odd MX scale dimension of a
+  # subtile kernel, None otherwise: decided once in _initKernel
+  # (SubtileScaleEmit.oddScaleSchemes) and read from here everywhere.
+  oddScaleScheme: tuple                  = (None, None)
+  # "modtile": dimensions whose global read has been emitted with the row remap
+  # of the ownership (the only global-read path that implements it).
+  modTileGlobalReadDims: set             = field(default_factory=set)
   # "modtile": {dim: [sgpr, placeholder module, emitted]} of the store arm being
-  # emitted, and the number of sgprs store arms of this kernel have held for it.
+  # emitted.
   modTileDist: dict                      = field(default_factory=dict)
-  modTileDistHoists: int                 = 0
   subtileFusedStoreNoActivation: bool    = False   # fused arm emits only the no-activation store body
   subtileM32ValidBlocksSgpr: Optional[int] = None  # SubtileMGuard SGPR
   subtileN16ValidBlocksSgpr: Optional[int] = None  # SubtileNGuard SGPR
@@ -8234,6 +8241,9 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
 
     self.consts = ConstValues()
     self.states = StateValues(version=version, kernel=kernel, kernelName=getKernelNameMin(kernel, self.debugConfig.splitGSU))
+    # The scale scheme of the odd MIWaveTile dimensions: the kernel's one
+    # decision, made here before anything is emitted.
+    self.states.oddScaleScheme = oddScaleSchemes(kernel, self.states.kernelName)
     # Allocation capabilities stay fixed even when a GSU store branch temporarily
     # uses the ordinary policy. Execution hooks resolve that branch's policy.
     self.states.tileProcessing = TileProcessingSettings(supportsSubtileImpl=True)
@@ -13101,53 +13111,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     if not kernel["UseSubtileImpl"]:
       (error, kb) = self.kernelBody(kernel, tensorParametersA, tensorParametersB)
     else:
-      # "modtile" ownership of an odd MIWaveTile dimension has to be decided
-      # before the schedule is known; a schedule that cannot serve it raises
-      # and the kernel is generated again with that dimension on "perm"
-      # (requestedOddScaleMode; "perm" has its own fallback to per-tile reads).
-      from .Components.Subtile.SubtileScaleEmit import OddScaleModeWithdrawn, resetModTileWithdrawn, \
-        resetModTileDistInline
-      withdrawn = set()
-      resetModTileWithdrawn()
-      resetModTileDistInline()
-      def generateAgain():
-        tensorParametersA.clear()
-        tensorParametersB.clear()
-        self._initKernel(kernel, tensorParametersA, tensorParametersB)
-        self._registerKernelArgs(kernel)
-        kernel["CustomKernel"]["args"] = self.kernelArgDefs
-        self.stringIdx = 0
-      # The "modtile" store arms each hold one sgpr per modtile dimension (the
-      # mod tile's per-wave distance, computed once at arm entry).  A kernel
-      # that does not come out within the register budget that way is generated
-      # again in the form that recomputes the distance at each use.
-      distInline = False
-      try:
-        while True:
-          try:
-            (error, kb) = self.kernelBodySubtile(kernel, tensorParametersA, tensorParametersB)
-          except OddScaleModeWithdrawn as ex:
-            assert ex.dim not in withdrawn
-            withdrawn.add(ex.dim)
-            resetModTileWithdrawn(kernel, withdrawn)
-            generateAgain()
-            continue
-          except RuntimeError:
-            # a register pool refusing to grow (occupancy limit)
-            if distInline or not self.states.modTileDistHoists:
-              raise
-            error = -1
-          if self.states.modTileDistHoists and not distInline and \
-              (error != 0 or self.sgprPool.size() > self.states.regCaps["MaxSgpr"]):
-            distInline = True
-            resetModTileDistInline(kernel)
-            generateAgain()
-            continue
-          break
-        kb = str(kb)
-      finally:
-        resetModTileWithdrawn()
-        resetModTileDistInline()
+      (error, kb) = self.kernelBodySubtile(kernel, tensorParametersA, tensorParametersB)
 
     kb = str(kb)
     if self.states.archCaps["HasVALUReadSGPRHazard"]:

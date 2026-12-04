@@ -672,8 +672,7 @@ def _grComputeOffset_legacy(module, writer, tileInfo, colId, rowId, output):
 def _grModTile(writer, tileInfo):
   """(waves, tiles per wave) when this data tensor's dimension uses the "modtile" ownership, else None."""
   from .SubtileScaleEmit import modTileDim
-  kernel = getattr(writer.states, "kernel", None)
-  return modTileDim(kernel, 0 if tileInfo.tc == 'A' else 1) if kernel is not None else None
+  return modTileDim(writer, 0 if tileInfo.tc == 'A' else 1)
 
 
 def _grComputeSubtileOffsets_legacy(writer, module, tileInfo):
@@ -707,6 +706,8 @@ def _grComputeSubtileOffsets_legacy(writer, module, tileInfo):
       for reg in rl:
         module.add(SMulI32(dst=sgpr(reg), src0=sgpr(stmp), src1=sgpr(strideRef), comment="%s: mod tile rows offset, %u"%(tc, regId)))
       writer.sgprPool.checkIn(stmp)
+      # this path (with _grComputeRowPartition_legacy(forGlobal=True)) is the one that remaps the rows
+      writer.states.modTileGlobalReadDims.add(0 if tc == 'A' else 1)
       continue
     for i, reg in enumerate(rl):
       if rl.is_sgpr:

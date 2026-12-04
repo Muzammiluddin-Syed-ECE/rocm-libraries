@@ -30,7 +30,6 @@ from rocisa.instruction import MacroInstruction, SAddCU32, SAddU32, SAndB32, \
 from rocisa.functions import vectorAddMultiplyBpe, vectorMultiply64Bpe
 from .ExecutionPolicy import isPersistent
 from .Components.Subtile.SubtileScaleEmit import modTileDim
-from rocisa.instruction import SLShiftRightB32 as _SLShiftRightB32Mod, VReadfirstlaneB32 as _VReadfirstlaneB32Mod
 from .Common import INDEX_CHARS, DataDirection, log2
 
 ##############################################################################
@@ -116,27 +115,15 @@ class AddrCalculation:
 
         (W-1)*(n-1) - w*(n-2) tiles of dimension dim (SubtileScaleEmit, modtile),
         scaled by `unit` per row / column.  Returns (sgpr holding it, sgpr the
-        caller checks back in or None): inside a store arm that holds the
-        distance (KernelWriterAssembly.modTileDistBegin) nothing is computed here.
+        caller checks back in or None).  The distance itself is held by the
+        store arm (KernelWriterAssembly.modTileDistBegin); only the scaling is
+        emitted here.
         """
-        numWaves, waveTiles = modTileDim(kernel, dim)
-        tile = (kernel["MatrixInstM"] if dim == 0 else kernel["MatrixInstN"]) * unit
         kw = self.kernelWriter
         if unit == 1:
-            sDist = kw.modTileDistSgpr(kernel, dim)
-            if sDist is not None:
-                return sDist, None
+            return kw.modTileDistSgpr(kernel, dim), None
         sMod = kw.sgprPool.checkOut(1, "modTileWaveDistance", preventOverflow=False)
-        if kw.modTileDistScaled(module, kernel, dim, unit, sMod) is not None:
-            return sMod, sMod
-        waveShift = int(log2(kernel["WavefrontSize"])) + (int(log2(kernel["MIWaveGroup"][0])) if dim == 1 else 0)
-        module.add(_VReadfirstlaneB32Mod(dst=sgpr(sMod), src=vgpr("Serial"), comment="mod tile: this wave's first Serial"))
-        module.add(_SLShiftRightB32Mod(dst=sgpr(sMod), src=sgpr(sMod), shiftHex=waveShift, comment="waveId along dim %u" % dim))
-        if dim == 0:
-            module.add(SAndB32(dst=sgpr(sMod), src0=sgpr(sMod), src1=numWaves - 1, comment="waveId0"))
-        module.add(SMulI32(dst=sgpr(sMod), src0=sgpr(sMod), src1=(waveTiles - 2) * tile, comment="w * (n-2) tiles"))
-        module.add(SSubU32(dst=sgpr(sMod), src0=(numWaves - 1) * (waveTiles - 1) * tile, src1=sgpr(sMod),
-                           comment="mod tile: (W-1)*(n-1) - w*(n-2) tiles past the slot offset"))
+        kw.modTileDistScaled(module, kernel, dim, unit, sMod)
         return sMod, sMod
 
     def _modTileStep(self, kernel, dim, rowInc=None):
@@ -145,7 +132,7 @@ class AddrCalculation:
         dim 0: the element is the mod slot (the M offset is applied per element).
         dim 1: the column cursor moves by rowInc onto or off the mod tile.
         """
-        mod = modTileDim(kernel, dim)
+        mod = modTileDim(self.kernelWriter, dim)
         if mod is None:
             return 0
         if dim == 0:
@@ -1108,9 +1095,9 @@ class AddrCalculation:
                 # (W-1)*(n-1) - w*(n-2) tiles past the cursor position of the
                 # wave's pair part.  Move the cursor by that per-wave distance when
                 # it steps onto the mod tile, and back when it steps off it.
-                modN = modTileDim(kernel, 1) if tc in ('D', 'C', 'TD') else None
+                modN = modTileDim(self.kernelWriter, 1) if tc in ('D', 'C', 'TD') else None
                 if modN is not None and numRows:
-                    numWavesN, waveTilesN = modN
+                    _, waveTilesN = modN
                     matN = kernel["MatrixInstN"]
                     assert not kernel["CompactLoopStore"] and dst == -1
                     onMod = self.coordOffset1 // matN == waveTilesN - 1
@@ -1118,18 +1105,9 @@ class AddrCalculation:
                     if onMod != wasOnMod:
                         kw = self.kernelWriter
                         sMod = kw.sgprPool.checkOut(1, "modTileSrdInc", preventOverflow=False)
-                        waveShift = int(log2(kernel["WavefrontSize"])) + int(log2(kernel["MIWaveGroup"][0]))
+                        # the distance in columns is held by the store arm
                         sDist = kw.modTileDistScaled(module, kernel, 1, tmpBpe, sMod)
-                        if sDist is not None:
-                            # the distance in columns is held by the store arm
-                            module.add(SMulI32(dst=sgpr(sMod), src0=sgpr(sDist), src1=sgpr(strideCD1), comment="in bytes of Srd%s" % tc))
-                        else:
-                            module.add(_VReadfirstlaneB32Mod(dst=sgpr(sMod), src=vgpr("Serial"), comment="mod tile: this wave's first Serial"))
-                            module.add(_SLShiftRightB32Mod(dst=sgpr(sMod), src=sgpr(sMod), shiftHex=waveShift, comment="waveIdN"))
-                            module.add(SMulI32(dst=sgpr(sMod), src0=sgpr(sMod), src1=(waveTilesN - 2) * matN * tmpBpe, comment="w * (n-2) tiles"))
-                            module.add(SSubU32(dst=sgpr(sMod), src0=(numWavesN - 1) * (waveTilesN - 1) * matN * tmpBpe, src1=sgpr(sMod),
-                                               comment="mod tile: (W-1)*(n-1) - w*(n-2) tiles past the pair part"))
-                            module.add(SMulI32(dst=sgpr(sMod), src0=sgpr(sMod), src1=sgpr(strideCD1), comment="in bytes of Srd%s" % tc))
+                        module.add(SMulI32(dst=sgpr(sMod), src0=sgpr(sDist), src1=sgpr(strideCD1), comment="in bytes of Srd%s" % tc))
                         if onMod:
                             module.add(SAddU32(dst=sgpr(dstLow), src0=sgpr(dstLow), src1=sgpr(sMod), comment="Srd%s onto the wave's mod tile (lower)" % tc))
                             module.add(SAddCU32(dst=sgpr(dstHigh), src0=sgpr(dstHigh), src1=0, comment="Srd%s onto the wave's mod tile (upper)" % tc))

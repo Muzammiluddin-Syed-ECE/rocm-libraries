@@ -28,6 +28,7 @@ from rocisa.instruction import GlobalInv, GlobalWb, SAddCU32, SAddU32, SAndB32, 
 from rocisa.functions import scalarStaticDivideAndRemainder, sMagicDiv2, vectorStaticMultiply, BranchIfNotZero, scalarUInt24DivideAndRemainder, scalarUInt32DivideAndRemainder
 
 from .Subtile.SubtileLREmit import localReadResetOffsetsSubtile
+from .Subtile.SubtileScaleEmit import usesGroupReadScaleScheme
 
 from ..Common import IsaVersion, print2, ceilDivide, log2, DataDirection
 from ..Common.Utilities import isMxf4SubtilePath, isSubtileSwizzledTensor
@@ -79,7 +80,7 @@ def _partialsStagingUnbiased(writer, kernel):
     registers freed below a spilled accumulator are exactly what the shifted
     window then hits), so it takes the unbiased form as well.
     """
-    return isMxf4SubtilePath(kernel) or bool(getattr(writer, "_oddScaleModeRequested", False))
+    return isMxf4SubtilePath(kernel) or usesGroupReadScaleScheme(writer)
 
 
 def skKGranularity(kernel):

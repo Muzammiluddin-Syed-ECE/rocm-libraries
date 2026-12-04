@@ -202,7 +202,7 @@ class ComputeStoreVgprsMFMA(ComputeStoreVgprs):
                 module.add(vectorStaticRemainder(dummy, tmpVgpr0, tmpVgpr0, kernel["MIWaveGroup"][1], tmpVgpr1Res, tmpSgprInfo))
             # Subtile kernels: each wave owns a contiguous block of MIWaveTile[1]*MIBShape1 cols.
             waveBlockCols = MIBShape1 * kernel["MIWaveTile"][1] if kernel.get("UseSubtileImpl") else MIBShape1
-            if modTileDim(kernel, 1) is not None:
+            if modTileDim(writer, 1) is not None:
                 # "modtile" ownership: a wave's pair part starts at tile wave*(n-1);
                 # the SrdC/SrdD cursor steps onto its mod tile (incrementToNextRow).
                 waveBlockCols = MIBShape1 * (kernel["MIWaveTile"][1] - 1)
@@ -235,7 +235,7 @@ class ComputeStoreVgprsMFMA(ComputeStoreVgprs):
             waveBlockRows = MIBShape0 * kernel["MIWaveTile"][0] if kernel.get("UseSubtileImpl") else MIBShape0
             if kernel.get("WaveTileContiguousA"):
                 waveBlockRows = MIBShape0 * kernel["MIWaveTile"][0]
-            if modTileDim(kernel, 0) is not None:
+            if modTileDim(writer, 0) is not None:
                 # "modtile" ownership: a wave's pair part starts at tile wave*(n-1);
                 # its mod tile is addressed separately (the single-tile store of the
                 # 16-bit destinations, KernelWriterAssembly.addStore / readInput otherwise).

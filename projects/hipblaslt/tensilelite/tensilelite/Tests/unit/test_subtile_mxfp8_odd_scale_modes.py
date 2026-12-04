@@ -5,7 +5,10 @@
 An odd per-wave MMA-tile count lets a wave or workgroup start in the second
 half of a 32-row scale swizzle group (start parity p).  The generator-internal
 mode (TENSILE_ODD_SCALE_MODE, default "pertile") selects how that is resolved;
-see SubtileScaleEmit.requestedOddScaleMode.
+see SubtileScaleEmit.oddScaleScheme.  The scheme of a dimension is a fixed
+function of the kernel and the switches, decided once per kernel; a kernel the
+decided scheme cannot serve is an error (OddScaleSchemeError), never another
+scheme.
 
   pertile  one byte-rotated ds_read_b32 per tile (test_subtile_mxfp8_odd_wavetile.py)
   perm     one aligned ds_read_b32 per tile pair, then one in-place v_perm_b32
@@ -14,18 +17,21 @@ see SubtileScaleEmit.requestedOddScaleMode.
 These tests pin:
   * a pure-Python model of the permute: for every odd tile count and both
     parities each tile ends up at the byte the even operand rule selects;
-  * the selector constants and the mode selection (default, per dimension,
-    fall back for one-tile dimensions);
+  * the selector constants and the scheme rule (default, per dimension,
+    one-tile dimensions, the "modtile" rule);
   * the emitted structure: aligned group reads through one address register,
     exactly one fix-up per read emission, none in loop copies that do not
     read, the MFMA operand rule, the two parity sources (per-wave vgpr,
     workgroup sgpr), the single-period placement at the first consumer, and
-    the fall back to per-tile reads when the odd dimension is partitioned.
+    the even cut of a partitioned odd dimension;
+  * the errors: a schedule, a register budget or a global-read path that
+    cannot serve the decided scheme.
 """
 
 import importlib.util
 import os
 import re
+import types
 
 import pytest
 
@@ -43,6 +49,8 @@ _emit = _base._emit
 _scale_reads = _base._scale_reads
 
 pytestmark = pytest.mark.unit
+
+# Both switches are unset at the start of every unit test (conftest._no_odd_scale_mode_switches).
 
 _ODD_M5_2W = [16, 16, 128, 1, 1, 5, 4, 2, 2]   # MT160x128: 5 A tiles per wave, two waves in M
 _ODD_M5_1W = [16, 16, 128, 1, 1, 5, 4, 1, 2]   # MT80x128: one wave in M (workgroup parity)
@@ -118,41 +126,46 @@ def _kernel(waveTile, pt=None):
             "ProblemType": pt or {"TransposeA": True, "TransposeB": False}}
 
 
+def _writer(kernel):
+    """What the readers of the decision need of a kernel writer: its per-kernel state."""
+    return types.SimpleNamespace(states=types.SimpleNamespace(kernel=kernel, oddScaleScheme=SSE.oddScaleSchemes(kernel)))
+
+
 def test_default_mode_is_pertile(monkeypatch):
     monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV, raising=False)
-    assert SSE.requestedOddScaleMode(_kernel((5, 5)), 0) == "pertile"
-    assert SSE.requestedOddScaleMode(_kernel((5, 5)), 1) == "pertile"
+    assert SSE.oddScaleScheme(_kernel((5, 5)), 0) == "pertile"
+    assert SSE.oddScaleScheme(_kernel((5, 5)), 1) == "pertile"
 
 
 def test_mode_is_per_dimension_and_only_for_three_or_more_odd_tiles(monkeypatch):
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "perm")
-    assert SSE.requestedOddScaleMode(_kernel((5, 4)), 0) == "perm"
-    assert SSE.requestedOddScaleMode(_kernel((5, 4)), 1) == "pertile"   # even: no parity
-    assert SSE.requestedOddScaleMode(_kernel((1, 3)), 0) == "pertile"   # one tile keeps its single read
-    assert SSE.requestedOddScaleMode(_kernel((1, 3)), 1) == "perm"
+    assert SSE.oddScaleScheme(_kernel((5, 4)), 0) == "perm"
+    assert SSE.oddScaleScheme(_kernel((5, 4)), 1) == "pertile"   # even: no parity
+    assert SSE.oddScaleScheme(_kernel((1, 3)), 0) == "pertile"   # one tile keeps its single read
+    assert SSE.oddScaleScheme(_kernel((1, 3)), 1) == "perm"
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "pertile,perm")
-    assert SSE.requestedOddScaleMode(_kernel((5, 5)), 0) == "pertile"
-    assert SSE.requestedOddScaleMode(_kernel((5, 5)), 1) == "perm"
+    assert SSE.oddScaleScheme(_kernel((5, 5)), 0) == "pertile"
+    assert SSE.oddScaleScheme(_kernel((5, 5)), 1) == "perm"
 
 
 def test_unknown_mode_is_an_error(monkeypatch):
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "permute")
     with pytest.raises(ValueError):
-        SSE.requestedOddScaleMode(_kernel((5, 5)), 0)
+        SSE.oddScaleScheme(_kernel((5, 5)), 0)
 
 
 def test_one_tile_dimensions_are_switched_separately(monkeypatch):
     monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV, raising=False)
     monkeypatch.setenv(SSE.ODD_SCALE_ONE_TILE_MODE_ENV, "perm")
-    assert SSE.requestedOddScaleMode(_kernel((1, 5)), 0) == "perm"
-    assert SSE.requestedOddScaleMode(_kernel((1, 5)), 1) == "pertile"   # governed by the other variable
-    assert SSE.requestedOddScaleMode(_kernel((1, 4)), 1) == "pertile"
+    assert SSE.oddScaleScheme(_kernel((1, 5)), 0) == "perm"
+    assert SSE.oddScaleScheme(_kernel((1, 5)), 1) == "pertile"   # governed by the other variable
+    assert SSE.oddScaleScheme(_kernel((1, 4)), 1) == "pertile"
     monkeypatch.setenv(SSE.ODD_SCALE_ONE_TILE_MODE_ENV, "pertile,perm")
-    assert SSE.requestedOddScaleMode(_kernel((1, 1)), 0) == "pertile"
-    assert SSE.requestedOddScaleMode(_kernel((1, 1)), 1) == "perm"
+    assert SSE.oddScaleScheme(_kernel((1, 1)), 0) == "pertile"
+    assert SSE.oddScaleScheme(_kernel((1, 1)), 1) == "perm"
     monkeypatch.setenv(SSE.ODD_SCALE_ONE_TILE_MODE_ENV, "remap")
     with pytest.raises(ValueError):
-        SSE.requestedOddScaleMode(_kernel((1, 1)), 0)
+        SSE.oddScaleScheme(_kernel((1, 1)), 0)
 
 
 @pytest.mark.parametrize("env, value, kernelTiles, dim", [
@@ -171,13 +184,22 @@ def test_removed_bodies_mode_is_rejected(monkeypatch, env, value, kernelTiles, d
     monkeypatch.setenv(env, value)
     assert "bodies" not in SSE.ODD_SCALE_MODES + SSE.ODD_SCALE_ONE_TILE_MODES + SSE.GROUP_READ_SCALE_MODES
     with pytest.raises(ValueError, match="%s=.*bodies.*: expected one of" % env):
-        SSE.requestedOddScaleMode(_kernel(kernelTiles), dim)
+        SSE.oddScaleScheme(_kernel(kernelTiles), dim)
 
 
 def test_removed_bodies_mode_fails_kernel_generation(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "bodies")
-    with pytest.raises(ValueError, match="expected one of pertile, perm, modtile, remap"):
+    with pytest.raises(ValueError, match="expected one of pertile, perm, modtile$"):
         _emit(gfx950_iim, assembler, _ODD_M5_2W)
+
+
+@pytest.mark.parametrize("value", ["remap", "remap,perm", "modtile,remap"])
+def test_removed_remap_value_is_rejected(monkeypatch, value):
+    """The value that named a scheme never built is an unknown mode."""
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, value)
+    assert "remap" not in SSE.ODD_SCALE_MODES
+    with pytest.raises(ValueError, match="expected one of pertile, perm, modtile$"):
+        SSE.oddScaleScheme(_kernel((5, 5)), 0 if value.startswith("remap") else 1)
 
 
 # ---------------------------------------------------------------------------
@@ -396,7 +418,6 @@ def test_perm_on_a_partitioned_dimension_single_period(_gp_gfx950, gfx950_iim, a
     """The dimension is cut at an even tile; the first piece also reads the dword of the group behind it."""
     e = lambda mode: _emit_with(monkeypatch, gfx950_iim, assembler, mi, mode, None, **_DU256)
     src = e("perm")
-    assert "not supported for this schedule" not in src
     assert {w for w, _, _ in _scale_reads(src, tc)} == {"group"}
     regions = _regions(src)
     loops = {n: t for n, t in regions.items() if n != "TAILLOOP"}
@@ -461,28 +482,25 @@ def test_perm_piece_model(numTiles, parity):
                     assert reg[t - t % 2].to_bytes(4, "little")[t % 2 + 2 * phase] == _scale(t, phase), (cuts, t, phase)
 
 
-def test_perm_falls_back_when_the_schedule_cannot_serve_it(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
-    """A schedule that reports the dimension as unsupported gets per-tile reads (no kernel in the pool needs it)."""
-    monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV, raising=False)
-    ref = _emit(gfx950_iim, assembler, _ODD_M13, **_DU256)
+def test_perm_is_an_error_when_the_schedule_cannot_serve_it(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    """A schedule that reports the dimension as unsupported is not a candidate; with none left the kernel is an error."""
     import tensilelite.Components.Subtile.LogicalScheduler as LS
     real = LS.LogicalScheduler._attach_scale_fix_ops
     def refuse(self):
         real(self)
-        self.scalePermUnsupported.update(self.config.scalePermTensors)
+        self.scalePermUnsupported.update(self.config.scaleGroupReadTensors)
     monkeypatch.setattr(LS.LogicalScheduler, "_attach_scale_fix_ops", refuse)
-    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "perm")
-    src = _emit(gfx950_iim, assembler, _ODD_M13, **_DU256)
-    assert "v_perm_b32" not in src
-    assert "odd scale mode perm not supported for this schedule" in src
-    assert {w for w, _, _ in _scale_reads(src, "MXSA")} == {"tile"}
-    assert len({r for _, _, r in _scale_reads(src, "MXSA")}) == 2
-    # same per-tile reads as the default kernel
-    count = lambda s: len(re.findall(r"// scaleMXSA\[tile\d+,", s))
-    assert count(src) == count(ref)
-    # and "modtile" on a single-wave dimension ends there too: modtile -> perm -> per-tile reads
-    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
-    assert _emit(gfx950_iim, assembler, _ODD_M13, **_DU256) == src
+    for mode, scheme in (("perm", "perm"), ("modtile", "perm")):       # one wave in M: the rule gives "perm" for both
+        monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, mode)
+        with pytest.raises(SSE.OddScaleSchemeError) as err:
+            _emit(gfx950_iim, assembler, _ODD_M13, **_DU256)
+        msg = str(err.value)
+        assert "no partition of the 13x4 MFMA tiles per wave serves the odd-tile scale scheme" in msg
+        assert '"%s" on SA' % scheme in msg and "its scale reads do not serve" in msg
+        assert "Cijk_" in msg, "the kernel is named"
+    # the default kernel does not ask the schedule for anything
+    monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV)
+    assert "v_perm_b32" not in _emit(gfx950_iim, assembler, _ODD_M13, **_DU256)
 
 
 # ---------------------------------------------------------------------------
@@ -591,67 +609,90 @@ def test_modtile_scale_bytes_model(waves, n):
             assert mod.to_bytes(4, "little")[2 * phase] == _scale(tiles[-1], phase)
 
 
-def test_modtile_mode_selection(monkeypatch):
+def test_modtile_rule(monkeypatch):
+    """ "modtile": several waves and 3+ tiles -> modtile; one wave -> perm.  Nothing else enters the rule."""
     from tensilelite.Common.DataType import DataType
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
-    monkeypatch.delenv(SSE.ODD_SCALE_ONE_TILE_MODE_ENV, raising=False)
     def k(waveTile, waveGroup, dual=True, dest="b"):
         d = _kernel(waveTile, {"TransposeA": True, "TransposeB": False, "DestDataType": DataType(dest),
                                "MXBlockA": 32, "MXBlockB": 32})
         d.update({"MIWaveGroup": list(waveGroup), "_DualPeriodMXFP8": dual})
         return d
-    assert SSE.requestedOddScaleMode(k((5, 4), (2, 2)), 0) == "modtile"
-    assert SSE.modTileDim(k((5, 4), (2, 2)), 0) == (2, 5) and SSE.modTileDim(k((5, 4), (2, 2)), 1) is None
-    # where "modtile" does not apply the dimension continues with "perm" (aligned reads)
-    assert SSE.requestedOddScaleMode(k((5, 5), (1, 4)), 0) == "perm"         # one wave in M
-    assert SSE.modTileDim(k((5, 5), (1, 4)), 0) is None
-    assert SSE.requestedOddScaleMode(k((5, 5), (1, 4)), 1) == "modtile"
-    assert SSE.requestedOddScaleMode(k((5, 4), (2, 2), dual=False), 0) == "modtile"
-    # a schedule that cannot serve the mode withdraws it, for that kernel and dimension only
-    kw = k((5, 5), (2, 2), dual=False)
-    try:
-        SSE.resetModTileWithdrawn(kw, {0})
-        assert SSE.requestedOddScaleMode(kw, 0) == "perm" and SSE.modTileDim(kw, 0) is None
-        assert SSE.requestedOddScaleMode(kw, 1) == "modtile"
-        assert SSE.requestedOddScaleMode(k((5, 5), (2, 2), dual=False), 0) == "modtile"
-    finally:
-        SSE.resetModTileWithdrawn()
-    assert SSE.requestedOddScaleMode(kw, 0) == "modtile"
-    # destinations: bf16, half and float32 stores address the mod tile; any other continues with "perm"
-    for dest, mode in (("b", "modtile"), ("h", "modtile"), ("s", "modtile"), ("F8", "perm"), ("d", "perm")):
-        assert SSE.requestedOddScaleMode(k((5, 4), (2, 2), dest=dest), 0) == mode, dest
-    assert SSE.modTileDim(k((5, 4), (2, 2), dest="s"), 0) == (2, 5)
+    def dims(kernel):
+        return tuple(SSE.modTileDim(_writer(kernel), d) for d in (0, 1))
+    assert SSE.oddScaleScheme(k((5, 4), (2, 2)), 0) == "modtile"
+    assert SSE.oddScaleSchemes(k((5, 4), (2, 2))) == ("modtile", None)       # even N: no scheme at all
+    assert dims(k((5, 4), (2, 2))) == ((2, 5), None)
+    assert SSE.oddScaleSchemes(k((5, 5), (1, 4))) == ("perm", "modtile")     # one wave in M
+    assert dims(k((5, 5), (1, 4))) == (None, (4, 5))
+    assert SSE.oddScaleSchemes(k((5, 5), (4, 1))) == ("modtile", "perm")
+    assert SSE.oddScaleSchemes(k((3, 15), (2, 2))) == ("modtile", "modtile")
+    # the same on the single-period path and with PrefetchAcrossPersistent
+    assert SSE.oddScaleSchemes(k((5, 4), (2, 2), dual=False)) == ("modtile", None)
     kp = k((5, 4), (2, 2))
     kp["PrefetchAcrossPersistent"] = 1
-    assert SSE.requestedOddScaleMode(kp, 0) == "perm" and SSE.modTileDim(kp, 0) is None
-    assert SSE.requestedOddScaleMode(k((5, 4), (2, 2)), 1) == "pertile"      # even: no parity
+    assert SSE.oddScaleSchemes(kp) == ("modtile", None) and dims(kp) == ((2, 5), None)
+    # the verified destinations
+    for dest in ("b", "h", "s"):
+        assert SSE.oddScaleScheme(k((5, 4), (2, 2), dest=dest), 0) == "modtile", dest
+    # any other destination is an error where "modtile" would apply, not another scheme ...
+    for dest in ("F8", "d"):
+        with pytest.raises(SSE.OddScaleSchemeError, match="only verified for the bf16, half and float32 destinations"):
+            SSE.oddScaleScheme(k((5, 4), (2, 2), dest=dest), 0)
+        with pytest.raises(SSE.OddScaleSchemeError, match="^some_kernel: TENSILE_ODD_SCALE_MODE=modtile: dimension 0 has 5 tiles on 2 waves"):
+            SSE.oddScaleSchemes(k((5, 4), (2, 2), dest=dest), "some_kernel")
+        # ... and no concern of the dimensions the rule gives "perm" or nothing
+        assert SSE.oddScaleSchemes(k((5, 4), (1, 2), dest=dest)) == ("perm", None)
+        assert SSE.oddScaleSchemes(k((4, 4), (2, 2), dest=dest)) == (None, None)
+    # no scheme without the subtile path, without MX scales, and none on "modtile" without the switch
+    plain = k((5, 5), (2, 2)); plain["UseSubtileImpl"] = False
+    assert SSE.oddScaleSchemes(plain) == (None, None)
+    noScaleB = k((5, 5), (2, 2)); noScaleB["ProblemType"]["MXBlockB"] = 0
+    assert SSE.oddScaleSchemes(noScaleB) == ("modtile", None)
     monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV)
-    assert SSE.modTileDim(k((5, 4), (2, 2)), 0) is None
+    assert SSE.oddScaleSchemes(k((5, 4), (2, 2))) == ("pertile", None) and dims(k((5, 4), (2, 2))) == (None, None)
+
+
+def test_decision_is_read_from_the_writer_state_not_the_environment(monkeypatch):
+    """modTileDim answers from the per-kernel decision; a later change of the switch does not move it."""
+    from tensilelite.Common.DataType import DataType
+    kernel = _kernel((5, 4), {"TransposeA": True, "TransposeB": False, "DestDataType": DataType("b"),
+                              "MXBlockA": 32, "MXBlockB": 32})
+    kernel["MIWaveGroup"] = [2, 2]
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    writer = _writer(kernel)
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "not a mode")
+    assert SSE.modTileDim(writer, 0) == (2, 5) and SSE.usesGroupReadScaleScheme(writer)
+    monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV)
+    assert SSE.modTileDim(_writer(kernel), 0) is None and not SSE.usesGroupReadScaleScheme(_writer(kernel))
+    # nothing is swallowed: a writer without the decision is an error
+    with pytest.raises(AttributeError):
+        SSE.modTileDim(types.SimpleNamespace(states=types.SimpleNamespace(kernel=kernel)), 0)
 
 
 def test_modtile_chain_one_tile_dimension(monkeypatch):
     """A one-tile dimension follows "modtile" with the one-tile "perm" variant unless its own switch is set."""
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
     monkeypatch.delenv(SSE.ODD_SCALE_ONE_TILE_MODE_ENV, raising=False)
-    assert SSE.requestedOddScaleMode(_kernel((1, 4)), 0) == "perm"
-    assert SSE.requestedOddScaleMode(_kernel((1, 1)), 0) == "perm"
-    assert SSE.requestedOddScaleMode(_kernel((1, 1)), 1) == "perm"
+    assert SSE.oddScaleScheme(_kernel((1, 4)), 0) == "perm"
+    assert SSE.oddScaleScheme(_kernel((1, 1)), 0) == "perm"
+    assert SSE.oddScaleScheme(_kernel((1, 1)), 1) == "perm"
     # an explicit value of the one-tile switch wins, per dimension
     for explicit in ("pertile", "perm"):
         monkeypatch.setenv(SSE.ODD_SCALE_ONE_TILE_MODE_ENV, explicit)
-        assert SSE.requestedOddScaleMode(_kernel((1, 4)), 0) == explicit
+        assert SSE.oddScaleScheme(_kernel((1, 4)), 0) == explicit
     monkeypatch.setenv(SSE.ODD_SCALE_ONE_TILE_MODE_ENV, "pertile,perm")
-    assert SSE.requestedOddScaleMode(_kernel((1, 1)), 0) == "pertile"
-    assert SSE.requestedOddScaleMode(_kernel((1, 1)), 1) == "perm"
+    assert SSE.oddScaleScheme(_kernel((1, 1)), 0) == "pertile"
+    assert SSE.oddScaleScheme(_kernel((1, 1)), 1) == "perm"
     # only "modtile" pulls the one-tile dimension along; the other modes leave it on its own switch
     monkeypatch.delenv(SSE.ODD_SCALE_ONE_TILE_MODE_ENV)
-    for other in ("perm", "pertile", "remap"):
+    for other in ("perm", "pertile"):
         monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, other)
-        assert SSE.requestedOddScaleMode(_kernel((1, 5)), 0) == "pertile"
+        assert SSE.oddScaleScheme(_kernel((1, 5)), 0) == "pertile"
     # an unknown main mode is still an error, also when only a one-tile dimension looks at it
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "permute")
     with pytest.raises(ValueError):
-        SSE.requestedOddScaleMode(_kernel((1, 4)), 0)
+        SSE.oddScaleScheme(_kernel((1, 4)), 0)
 
 
 def test_modtile_chain_is_per_dimension(monkeypatch):
@@ -667,20 +708,20 @@ def test_modtile_chain_is_per_dimension(monkeypatch):
     for setting, expect in (("modtile,pertile", ("perm", "pertile")), ("pertile,modtile", ("pertile", "perm")),
                             ("perm,modtile", ("perm", "perm")),
                             ("modtile,perm", ("perm", "perm")), ("pertile,perm", ("pertile", "perm")),
-                            ("perm,pertile", ("perm", "pertile")), ("remap,modtile", ("pertile", "perm"))):
+                            ("perm,pertile", ("perm", "pertile"))):
         monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, setting)
-        assert (SSE.requestedOddScaleMode(one, 0), SSE.requestedOddScaleMode(one, 1)) == expect, setting
+        assert (SSE.oddScaleScheme(one, 0), SSE.oddScaleScheme(one, 1)) == expect, setting
     multi = k((5, 5), (2, 2))
     for setting, expect in (("modtile,pertile", ("modtile", "pertile")), ("perm,modtile", ("perm", "modtile")),
                             ("modtile,perm", ("modtile", "perm"))):
         monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, setting)
-        assert (SSE.requestedOddScaleMode(multi, 0), SSE.requestedOddScaleMode(multi, 1)) == expect, setting
+        assert (SSE.oddScaleScheme(multi, 0), SSE.oddScaleScheme(multi, 1)) == expect, setting
     # one-tile dimensions: only the dimension whose main mode is "modtile" follows
     skinny = k((1, 1), (2, 2))
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile,perm")
-    assert (SSE.requestedOddScaleMode(skinny, 0), SSE.requestedOddScaleMode(skinny, 1)) == ("perm", "pertile")
+    assert (SSE.oddScaleScheme(skinny, 0), SSE.oddScaleScheme(skinny, 1)) == ("perm", "pertile")
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "pertile,modtile")
-    assert (SSE.requestedOddScaleMode(skinny, 0), SSE.requestedOddScaleMode(skinny, 1)) == ("pertile", "perm")
+    assert (SSE.oddScaleScheme(skinny, 0), SSE.oddScaleScheme(skinny, 1)) == ("pertile", "perm")
 
 
 def test_modtile_structure(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
@@ -724,7 +765,7 @@ def _emit_with(monkeypatch, gfx950_iim, assembler, mi, mode=None, oneTile=None, 
     return _emit(gfx950_iim, assembler, mi, **over)
 
 
-def test_modtile_falls_back_to_perm_on_a_single_wave_dimension(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+def test_modtile_rule_gives_perm_on_a_single_wave_dimension(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     e = lambda mi, mode=None, oneTile=None, **over: _emit_with(monkeypatch, gfx950_iim, assembler, mi, mode, oneTile, **over)
     # one wave in the odd dimension: the kernel "perm" gives, not per-tile reads
     src = e(_ODD_M5_1W, "modtile")
@@ -739,7 +780,7 @@ def test_modtile_falls_back_to_perm_on_a_single_wave_dimension(_gp_gfx950, gfx95
     # explicit per-dimension settings keep the named mode on the other dimension
     assert e(mixed, "modtile,pertile") == e(mixed, "perm,pertile")
     assert e(mixed, "pertile,modtile") != src
-    # a dimension "modtile" serves is not touched by the chain
+    # several waves: "modtile" itself
     assert e(_ODD_M5_2W, "modtile") != e(_ODD_M5_2W, "perm")
     assert "scaleMXSA[modtile" in e(_ODD_M5_2W, "modtile")
 
@@ -760,29 +801,50 @@ def test_modtile_one_tile_dimension_gets_the_one_tile_perm(_gp_gfx950, gfx950_ii
     assert _fixups(src, "MXSA") and "scaleMXSB[modtile" in src
 
 
-def test_withdrawn_modtile_continues_with_perm(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+def test_modtile_is_an_error_when_the_schedule_cannot_serve_it(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    """No "generate the kernel again": a schedule that cannot serve "modtile" fails the kernel, naming it and the reason."""
     e = lambda mi, mode=None, oneTile=None, **over: _emit_with(monkeypatch, gfx950_iim, assembler, mi, mode, oneTile, **over)
-    refPerm = e(_ODD_M7_2W, "perm", **_DU256)
-    assert _fixups(refPerm, "MXSA")
-    # A schedule that cannot serve "modtile": it is withdrawn and the kernel generated again, with "perm".
-    import tensilelite.Components.Subtile.Kernel as SK
-    real = SK.finalizeOddScaleMode
-    calls = []
-    def refuse(refused):
-        def f(writer, kernel, ti_, supported):
-            if ti_.tc == "MXSA":
-                calls.append(ti_.scaleMode)
-            return real(writer, kernel, ti_, supported and ti_.scaleMode not in refused)
-        return f
-    monkeypatch.setattr(SK, "finalizeOddScaleMode", refuse(("modtile",)))
-    assert e(_ODD_M7_2W, "modtile", **_DU256) == refPerm, "withdrawn: the perm kernel"
-    assert calls == ["modtile", "perm"] and SSE._modTileWithdrawn[0] is None
-    monkeypatch.setattr(SK, "finalizeOddScaleMode", real)
+    import tensilelite.Components.Subtile.LogicalScheduler as LS
+    import tensilelite.KernelWriterAssembly as KWA
+    real = LS.LogicalScheduler._attach_scale_fix_ops
+    def refuse(self):
+        real(self)
+        self.scalePermUnsupported.update(self.config.scaleModTensors)
+    bodies = []
+    realBody = KWA.KernelWriterAssembly.kernelBodySubtile
+    def countBody(self, *args, **kwargs):
+        bodies.append(self.states.oddScaleScheme)
+        return realBody(self, *args, **kwargs)
+    monkeypatch.setattr(KWA.KernelWriterAssembly, "kernelBodySubtile", countBody)
+    with monkeypatch.context() as m:
+        m.setattr(LS.LogicalScheduler, "_attach_scale_fix_ops", refuse)
+        with pytest.raises(SSE.OddScaleSchemeError) as err:
+            e(_ODD_M7_2W, "modtile", **_DU256)
+    msg = str(err.value)
+    assert "Cijk_" in msg and '"modtile" on SA' in msg and "its scale reads do not serve" in msg
+    assert bodies == [("modtile", None)], "one generation pass, with the decided scheme"
+    # the same kernel is fine with the real schedule, and is not the "perm" kernel
+    src = e(_ODD_M7_2W, "modtile", **_DU256)
+    assert "scaleMXSA[modtile]: byte fix-up" in src and src != e(_ODD_M7_2W, "perm", **_DU256)
+    assert bodies[1:] == [("modtile", None), ("perm", None)]
+
+
+def test_modtile_rule_single_wave_partitioned_dimension(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    e = lambda mi, mode=None, oneTile=None, **over: _emit_with(monkeypatch, gfx950_iim, assembler, mi, mode, oneTile, **over)
     # a single-wave dimension the single-period schedule reads in pieces: "perm", with the dimension cut at an even tile
     part = [16, 16, 128, 1, 1, 11, 4, 1, 2]
     src = e(part, "modtile", **_DU256)
     assert src == e(part, "perm", **_DU256)
-    assert "not supported for this schedule" not in src and _fixups(src, "MXSA")
+    assert _fixups(src, "MXSA") and {w for w, _, _ in _scale_reads(src, "MXSA")} == {"group"}
+
+
+def test_modtile_needs_the_global_read_path_that_remaps_the_rows(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    """The store and guard remaps are unconditional; a global read that does not follow the ownership is an error."""
+    import tensilelite.Components.Subtile.SubtileGREmit as GR
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    monkeypatch.setattr(GR, "_grModTile", lambda writer, tileInfo: None)
+    with pytest.raises(AssertionError, match='"modtile" on dimension 0, but its global read does not follow the ownership'):
+        _emit(gfx950_iim, assembler, _ODD_M5_2W)
 
 
 def _problem_type(dest):
@@ -804,7 +866,7 @@ def test_modtile_other_destinations(_gp_gfx950, gfx950_iim, assembler, monkeypat
             reads = re.findall(r"ds_read_b32 (v\d+), (v\d+) offset:(\d+)\s*// scale%s\[(group\d|modtile)," % tc, body)
             assert [r[3] for r in reads] == ["group0", "group1", "modtile"], reads
             assert len(re.findall(r"v_perm_b32 .*// scale%s\[modtile\]" % tc, body)) == 1
-        assert "start-parity byte fix-up" not in src and "not supported for this schedule" not in src
+        assert "start-parity byte fix-up" not in src
         # the global read follows the ownership ...
         assert ("A: mod tile strip" in src) == ("MXSA" in tcs) and ("B: mod tile strip" in src) == ("MXSB" in tcs)
         if "MXSA" in tcs and dest == "s":
@@ -819,7 +881,6 @@ def test_modtile_single_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
     src = _emit(gfx950_iim, assembler, _ODD_M7_2W, **_DU256)
     assert "scaleMXSA[modtile]: byte fix-up" in src
-    assert "not supported for this schedule" not in src
     # M partitioned (MT352x128): the cut is at an even tile and only the piece with the mod tile is fixed up
     part = _emit(gfx950_iim, assembler, [16, 16, 128, 1, 1, 11, 4, 2, 2], **_DU256)
     assert "scaleMXSA[modtile]: byte fix-up" in part
@@ -827,12 +888,44 @@ def test_modtile_single_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     assert part != _emit(gfx950_iim, assembler, [16, 16, 128, 1, 1, 11, 4, 2, 2], **_DU256)
 
 
+def test_partition_candidate_that_does_not_converge(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    """The scheduler says "no schedule for this candidate" with its own exception; only a piece list may be skipped for it."""
+    import tensilelite.Components.Subtile.LogicalScheduler as LS
+    assert not issubclass(LS.ScheduleNotConverged, AssertionError)
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    mi = [16, 16, 128, 1, 1, 13, 5, 2, 2]      # needs the piece list 6 + 7
+    real = LS.LogicalScheduler._assign_vgpr_tiles_free_list_pass
+    def lists_fail(self, pad_short_partitions):
+        cfg = self.config
+        if isinstance(cfg.partitionSizeM, list) or isinstance(cfg.partitionSizeN, list):
+            return False
+        return real(self, pad_short_partitions)
+    with monkeypatch.context() as m:
+        m.setattr(LS.LogicalScheduler, "_assign_vgpr_tiles_free_list_pass", lists_fail)
+        with pytest.raises(SSE.OddScaleSchemeError) as err:
+            _emit(gfx950_iim, assembler, mi, **_DU256)
+    msg = str(err.value)
+    assert "[6, 7] x 5: assign_vgpr_tiles did not converge" in msg and "13 x 5: " in msg and "vgprs" in msg
+    # a size (not a piece list) that does not converge is not skipped
+    with monkeypatch.context() as m:
+        m.setattr(LS.LogicalScheduler, "_assign_vgpr_tiles_free_list_pass", lambda self, pad_short_partitions: False)
+        with pytest.raises(LS.ScheduleNotConverged):
+            _emit(gfx950_iim, assembler, mi, **_DU256)
+    # an assertion inside a candidate is a failed assertion, not "next candidate"
+    def broken(self, pad_short_partitions):
+        raise AssertionError("broken scheduler")
+    with monkeypatch.context() as m:
+        m.setattr(LS.LogicalScheduler, "_assign_vgpr_tiles_free_list_pass", broken)
+        with pytest.raises(AssertionError, match="broken scheduler"):
+            _emit(gfx950_iim, assembler, mi, **_DU256)
+
+
 @pytest.mark.parametrize("mi,tc", [([16, 16, 128, 1, 1, 13, 5, 2, 2], "MXSA"), ([16, 16, 128, 1, 1, 5, 13, 2, 2], "MXSB")])
 def test_modtile_single_period_cut_below_half(_gp_gfx950, gfx950_iim, assembler, monkeypatch, mi, tc):
     """13 tiles next to 5 (65 per wave): no cut with the larger piece first fits the registers; 6 + 7 does."""
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
     src = _emit(gfx950_iim, assembler, mi, **_DU256)
-    assert "not supported for this schedule" not in src and "start-parity byte fix-up" not in src
+    assert "start-parity byte fix-up" not in src
     assert "scaleMXSA[modtile]: byte fix-up" in src and "scaleMXSB[modtile]: byte fix-up" in src
     body = _regions(src)["MAINLOOP_C0"]
     # two read events: tiles 0..5 (three pair dwords), and tiles 6..12 (three pair dwords and the mod tile)
@@ -883,27 +976,19 @@ def test_modtile_distance_is_computed_once_per_store_arm(_gp_gfx950, gfx950_iim,
     assert not re.search(r"// mod tile: \(W-1\)\*\(n-1\) - w\*\(n-2\) tiles past", post)
 
 
-def test_modtile_distance_is_recomputed_when_the_sgpr_budget_is_exceeded(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
-    """A kernel whose store arms cannot spare the sgpr keeps the form that holds none."""
+def test_modtile_distance_sgpr_over_budget_is_an_error(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    """The held distance is the only form: a store arm that cannot spare the sgpr fails the kernel."""
     import tensilelite.KernelWriterAssembly as KWA
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
     hoisted = _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
-    with monkeypatch.context() as m:
-        m.setattr(KWA, "modTileDistHoistAllowed", lambda kernel: False)
-        inline = _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
-    assert "held for this store arm" not in inline
-    assert inline.count(_MOD_SERIAL) > hoisted.count(_MOD_SERIAL) > 0
-    assert len(inline.splitlines()) > len(hoisted.splitlines())
+    assert "held for this store arm" in hoisted
 
     # Every sgpr up to the cap is in use when a store arm asks for the distance
     # register: holding it grows the pool past MaxSgpr.
     real = KWA.KernelWriterAssembly.modTileDistBegin
     passes = []
     def tight(self, kernel, module):
-        if not KWA.modTileDistHoistAllowed(kernel):
-            passes.append("inline")
-            return real(self, kernel, module)
-        passes.append("held")
+        passes.append(self.states.kernelName)
         cap = self.states.regCaps["MaxSgpr"]
         fill = []
         while self.sgprPool.size() < cap or self.sgprPool.available() > 0:
@@ -913,27 +998,30 @@ def test_modtile_distance_is_recomputed_when_the_sgpr_budget_is_exceeded(_gp_gfx
         finally:
             for f in fill:
                 self.sgprPool.checkIn(f)
-        assert self.sgprPool.size() > cap
     monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistBegin", tight)
-    src = _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
-    assert src == inline, "generated again without the held register"
-    assert "held" in passes and passes[-1] == "inline" and "held" not in passes[passes.index("inline"):]
-    assert SSE._modTileDistInline[0] is None, "the fallback is per kernel"
-    # and the same kernel keeps the hoist when the pool has room
+    with pytest.raises(SSE.OddScaleSchemeError) as err:
+        _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
+    assert len(passes) == 1, "no second generation pass"
+    msg = str(err.value)
+    assert passes[0] in msg and '"modtile" on dimension 0' in msg and "holding the mod-tile distance for a store arm needs" in msg
+    # and the same kernel is generated as before when the pool has room
     monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistBegin", real)
     assert _emit(gfx950_iim, assembler, _BOTH_ODD_2W) == hoisted
 
 
-def test_modtile_distance_hold_does_not_touch_the_other_modes(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+def test_modtile_distance_is_not_available_outside_a_store_arm(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    """There is no recompute-at-each-use form to fall into."""
     import tensilelite.KernelWriterAssembly as KWA
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistBegin", lambda self, kernel, module: None)
+    with pytest.raises(AssertionError, match="mod-tile distance of dimension 0 used outside a store arm"):
+        _emit(gfx950_iim, assembler, _ODD_M5_2W)
+
+
+def test_modtile_distance_hold_does_not_touch_the_other_modes(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     for mode in (None, "perm"):
         if mode is None:
             monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV, raising=False)
         else:
             monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, mode)
-        src = _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
-        assert "mod tile" not in src
-        with monkeypatch.context() as m:
-            m.setattr(KWA, "modTileDistHoistAllowed", lambda kernel: False)
-            assert _emit(gfx950_iim, assembler, _BOTH_ODD_2W) == src
-
+        assert "mod tile" not in _emit(gfx950_iim, assembler, _BOTH_ODD_2W)

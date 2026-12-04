@@ -64,6 +64,7 @@ class _States:
     laneSGPRCount = 2
     subtileLdsSwizzle = True
     unrollIdx = 0
+    oddScaleScheme = (None, None)
 
     def __init__(self):
         self.vgprPool = _Pool()

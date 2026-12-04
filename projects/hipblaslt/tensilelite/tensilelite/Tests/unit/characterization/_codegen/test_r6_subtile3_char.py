@@ -120,6 +120,7 @@ def _mock_states():
         agprPool = _MockPool()
         vgprPool = _MockPool()
         archCaps = {"LDSBankCount": 32, "LDSBankWidth": 4}
+        oddScaleScheme = (None, None)
     return _S()
 
 

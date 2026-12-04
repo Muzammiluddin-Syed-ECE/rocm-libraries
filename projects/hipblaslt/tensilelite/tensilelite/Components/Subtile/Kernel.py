@@ -10,7 +10,7 @@ from functools import singledispatch
 from typing import Dict, List, NamedTuple, Optional, Tuple, Type
 from .LogicalScheduler import (
       LogicalScheduler, SchedulerConfig as MFMASchedulerConfig,
-      ReadGranularity, GRPlacementStrategy)
+      ReadGranularity, GRPlacementStrategy, ScheduleNotConverged)
 
 from ...Common import printWarning, roundUp, print2, DebugConfig, DataDirection, \
   INDEX_CHARS, IsaVersion, ceilDivide, plsinBlockSchedTile, isMxf4SubtilePath
@@ -122,14 +122,13 @@ from .SubtileLREmit import (
     emitSingleDsRead, emitSubtileDsRead, setExecMask,
 )
 from .SubtileScaleEmit import (
-    emitScaleGRLoad, emitScaleLRLoad, OddScaleModeWithdrawn,
+    emitScaleGRLoad, emitScaleLRLoad, OddScaleSchemeError,
     emitScaleGRPtrUpdate, emitScaleGRLDSSwap, emitScaleLRLDSSwap,
     graTileAssignmentScaleSwizzled, lraTileAssignmentScaleSwizzled,
     globalReadDoScaleSubtile, localReadDoScaleSubtile,
     globalReadScalePtrUpdates, globalReadScaleSwizzledDTLInitCommonSgpr,
     emitSubtileScaleDsRead,
-    requestedOddScaleMode, finalizeOddScaleMode, GROUP_READ_SCALE_MODES,
-    modTileDim, modTileOwnedTiles, modTileValidRows,
+    GROUP_READ_SCALE_MODES,
 )
 
 class ABGRTile:
@@ -627,16 +626,11 @@ class TileInfo:
       # points at the right group and byte for the runtime parity.  Even counts
       # keep the pair-per-register path unchanged.
       self.perTileScale        = (kernel["MIWaveTile"][0 if isA else 1] % 2 == 1)
-      # How an odd dimension resolves the start parity (see SubtileScaleEmit.
-      # requestedOddScaleMode).  "pertile" is the per-tile read described above.
-      # The requested mode is provisional until the loop schedule is known
-      # (finalizeOddScaleMode); a mode a configuration cannot support falls
-      # back to "pertile".
-      self.scaleMode           = requestedOddScaleMode(kernel, 0 if isA else 1) if self.perTileScale else "pertile"
-      self.scaleModeFinal      = (self.scaleMode == "pertile")
-      if not self.scaleModeFinal:
-        # Not a shipped register layout: see StreamK._partialsStagingUnbiased.
-        writer._oddScaleModeRequested = True
+      # How an odd dimension resolves the start parity: the kernel's one
+      # decision (SubtileScaleEmit.oddScaleSchemes, made in _initKernel).
+      # "pertile" is the per-tile read described above.
+      self.scaleMode           = writer.states.oddScaleScheme[0 if isA else 1] if self.perTileScale else "pertile"
+      assert self.scaleMode is not None, "scale%s: no scale scheme decided for an odd dimension" % tc
       self.loadRatioGR         = 0
       self.numGRPerSubtile     = 1
       self.numGRTotal          = 1  # one buffer_load covers the full scale tile grid
@@ -833,10 +827,10 @@ class TileInfo:
       if self.scaleMode in GROUP_READ_SCALE_MODES:
         # Aligned pair reads through one address register (+ its LDS swap) and a
         # persistent byte selector for the v_perm fix-up.  Off the dual-period
-        # path the mode can still fall back to "pertile" once the partitioning
-        # is known, which needs a second address register and swap: the selector
-        # then becomes that address and the spare its swap, so the register
-        # count matches "pertile" until the mode is final.
+        # path one more register is held until the loop schedule is chosen
+        # (releaseScaleSpareVgpr).  Nothing reads it; it is what keeps the
+        # register numbering of these kernels as verified.  Dropping it is a
+        # separate change that moves their registers.
         numLR = 2 if self.scaleMode == "modtile" else 1   # modtile: pair part, mod tile
         self._scalePermSelVgpr = writer.vgprPool.checkOut(1, tag="allocOffsetRegisters_scalePermSel")
         self._scaleModeSpareVgpr = None
@@ -895,6 +889,13 @@ class TileInfo:
       if v is not None:
         writer.vgprPool.checkIn(v)
         setattr(self, attr, None)
+
+  def releaseScaleSpareVgpr(self, writer):
+    """Return the register a group-read scale dimension holds until the loop schedule is chosen."""
+    v = getattr(self, '_scaleModeSpareVgpr', None)
+    if v is not None:
+      writer.vgprPool.checkIn(v)
+      self._scaleModeSpareVgpr = None
 
   # --- Emit dispatchers ---
   # For ABTilePair: route through self.gr / self.lr (mutable runtime tiles).
@@ -1583,45 +1584,44 @@ def mainLoop(writer, kernel):
       tailPartitionSizeM = 0
   if wider and not tailOwnTiles:
       candidates = wider
-  # Odd-tile scale dimensions that asked for the "perm" scheme.  Whether a
-  # schedule can serve it (the dimension's scale reads must come as one event
-  # covering the whole dimension) is only known once it is built, so a
-  # candidate is rebuilt without the tensors it reports as unsupported.
+  # Odd-tile scale dimensions read by aligned group dwords ("perm", "modtile";
+  # decided per kernel, states.oddScaleScheme).  A schedule serves such a
+  # dimension or it does not (LogicalScheduler.scalePermUnsupported); one that
+  # does not is not a candidate.
   scaleModeOf = {t: ti.scaleMode for t, ti in (('SA', scaleTiA), ('SB', scaleTiB))
-                 if ti is not None and ti.perTileScale and not ti.scaleModeFinal}
-  scalePermRequested = tuple(t for t in ('SA', 'SB') if scaleModeOf.get(t) in GROUP_READ_SCALE_MODES)
-  # "modtile" and "perm" read one aligned dword per tile pair, so a partition
-  # boundary must not split a pair: only cuts at an even tile are tried.
-  # The dual-period schedule reads the scales of a dimension as one event
-  # whatever the partitioning, so it keeps its forced split.  Otherwise the
-  # partitioned dimension is cut in two at an even tile, largest first, then
-  # in more pieces (equal even pieces, the odd rest last).  Pieces are
-  # multiples of the global-read width, as for every odd dimension (a piece
-  # list is taken as given, MFMASchedulerConfig._normalize_partition_sizes
-  # aligns a size).
+                 if ti is not None and ti.perTileScale and ti.scaleMode in GROUP_READ_SCALE_MODES}
+  groupReadTensors = tuple(t for t in ('SA', 'SB') if t in scaleModeOf)
+  # These schemes read one aligned dword per tile pair, so a partition boundary
+  # must not split a pair: only cuts at an even tile are tried.  The
+  # dual-period schedule reads the scales of a dimension as one event whatever
+  # the partitioning, so it keeps its forced split.  Otherwise the candidates
+  # of a partitioned dimension of n tiles are, in this order:
+  #   - the whole dimension;
+  #   - the cuts in two at an even tile with the larger piece first, from the
+  #     largest first piece down to half the dimension;
+  #   - the cut in two with the smaller piece first, [s, n - s], for an even s
+  #     between 2n/5 and n/2 (13 tiles: 6 + 7; 256:2x2:13x5 fits no other).
+  # Pieces are multiples of the global-read width, as for every odd dimension
+  # (a piece list is taken as given, MFMASchedulerConfig.
+  # _normalize_partition_sizes aligns a size).
   #   "modtile": the pairs need no fix-up; the mod tile is in the last piece.
   #   "perm": every piece but the last also reads the dword of the group
   #     behind it (LogicalScheduler._attach_scale_fix_ops).
-  # A "modtile" dimension no such split serves is withdrawn (the kernel is
-  # generated again); a "perm" dimension falls back to per-tile reads with
-  # the usual candidates.
   cutDim = None
-  baseCandidates = candidates
   if forcedPartition is None and len(candidates) > 1:
     for t_, idx_, full_, gr_ in (('SA', 0, M, grAGran), ('SB', 1, N, grBGran)):
-      if scaleModeOf.get(t_) in ("modtile", "perm") and any(c[idx_] != full_ for c in candidates):
+      if t_ in scaleModeOf and any(c[idx_] != full_ for c in candidates):
         cutDim = (t_, idx_)
         other_ = candidates[0][1 - idx_]
         sizes_ = [full_] + [s_ for s_ in range(full_ - 1, 0, -1) if s_ % 2 == 0 and 2 * s_ >= full_]
         step_ = max(2, int(gr_.mn))
         for s_ in range(full_ - 1, 1, -1):
-          if s_ % step_ == 0 and s_ % 2 == 0 and 2 * s_ < full_:
-            k_ = full_ // s_
-            rest_ = full_ - k_ * s_
-            sizes_.append([s_] * k_ + [rest_] if 2 * rest_ >= s_ else [s_] * (k_ - 1) + [s_ + rest_])
+          rest_ = full_ - 2 * s_
+          if s_ % step_ == 0 and s_ % 2 == 0 and 0 < 2 * rest_ < s_:
+            sizes_.append([s_, s_ + rest_])
         candidates = [((s_, other_) if idx_ == 0 else (other_, s_)) for s_ in sizes_]
 
-  def buildSchedule(partSizeM, partSizeN, scalePermTensors):
+  def buildSchedule(partSizeM, partSizeN):
     hasTDM = bool(kernel.get("enableTDMA")) and bool(kernel.get("enableTDMB"))
     grPlacement = (GRPlacementStrategy.BUNCHED if hasTDM
                    else GRPlacementStrategy.SPREAD)
@@ -1654,74 +1654,55 @@ def mainLoop(writer, kernel):
         tailOwnTiles=tailOwnTiles,
         tailPartitionSizeN=tailPartitionSizeN,
         tailPartitionSizeM=tailPartitionSizeM,
-        scalePermTensors=tuple(t for t in scalePermTensors if scaleModeOf[t] == "perm"),
-        scaleModTensors=tuple(t for t in scalePermTensors if scaleModeOf[t] == "modtile"),
+        scalePermTensors=tuple(t for t in groupReadTensors if scaleModeOf[t] == "perm"),
+        scaleModTensors=tuple(t for t in groupReadTensors if scaleModeOf[t] == "modtile"),
     )
 
     scheduler = LogicalScheduler(cfg)
     scheduler.build()
     return scheduler
 
-  def buildDropping(partSizeM, partSizeN):
-    """The schedule of a candidate, without the group-read tensors it cannot serve."""
-    scalePermTensors = scalePermRequested
-    while True:
-      scheduler = buildSchedule(partSizeM, partSizeN, scalePermTensors)
-      if not scheduler.scalePermUnsupported:
-        return scheduler
-      scalePermTensors = tuple(t for t in scalePermTensors
-                               if t not in scheduler.scalePermUnsupported)
-
   def fitsBudget(scheduler):
     return vgprUsed + scheduler.getNumVgpr(tiA, tiB, scaleTiA, scaleTiB) <= vgprBudget
 
-  def isPieceList(partSizeM, partSizeN):
-    """A cut in more than two pieces (given as a list); the register assignment may not converge for one."""
-    return isinstance(partSizeM, list) or isinstance(partSizeN, list)
-
-  fits = False
-  permCut = cutDim is not None and scaleModeOf[cutDim[0]] == "perm"
-  if permCut:
-    # The full dimension first, exactly as without the cut; then the even cuts,
-    # taken only where "perm" serves the dimension; else the usual candidates.
-    scheduler = buildDropping(*candidates[0])
-    fits = fitsBudget(scheduler)
-    if not fits:
-      for partSizeM, partSizeN in candidates[1:]:
-        try:
-          cut = buildSchedule(partSizeM, partSizeN, scalePermRequested)
-          if cutDim[0] in cut.scalePermUnsupported:
-            continue
-          if cut.scalePermUnsupported:
-            cut = buildDropping(partSizeM, partSizeN)
-            if cutDim[0] not in cut.config.scaleGroupReadTensors:
-              continue
-        except AssertionError:
-          if not isPieceList(partSizeM, partSizeN):
-            raise
-          continue
-        if fitsBudget(cut):
-          scheduler, fits = cut, True
-          break
-    if not fits:
-      candidates = baseCandidates[1:]
-  if not fits:
-    for partSizeM, partSizeN in candidates:
-      try:
-        scheduler = buildDropping(partSizeM, partSizeN)
-      except AssertionError:
-        if not isPieceList(partSizeM, partSizeN):
-          raise
-        continue
-      if fitsBudget(scheduler):
-          fits = True
-          break
-  if cutDim is not None and not permCut and not fits:
-    # no even split fits the registers: the dimension continues without "modtile"
-    raise OddScaleModeWithdrawn(cutDim[1])
-  for t, ti in (('SA', scaleTiA), ('SB', scaleTiB)):
-    if ti is not None:
-      finalizeOddScaleMode(writer, kernel, ti, supported=(t in scheduler.config.scaleGroupReadTensors))
+  # The first candidate that fits the registers; the last one built when none
+  # does (the register overflow is then reported where it happens).
+  scheduler, fits, refused = None, False, []
+  for partSizeM, partSizeN in candidates:
+    try:
+      candidate = buildSchedule(partSizeM, partSizeN)
+    except ScheduleNotConverged as ex:
+      # only a cut given as a piece list is allowed not to converge
+      if not (isinstance(partSizeM, list) or isinstance(partSizeN, list)):
+        raise
+      refused.append("%r x %r: %s" % (partSizeM, partSizeN, ex))
+      continue
+    if candidate.scalePermUnsupported:
+      refused.append("%r x %r: its scale reads do not serve %s" % (
+          partSizeM, partSizeN, ", ".join("\"%s\" on %s" % (scaleModeOf[t], t) for t in sorted(candidate.scalePermUnsupported))))
+      continue
+    scheduler = candidate
+    if fitsBudget(scheduler):
+      fits = True
+      break
+    refused.append("%r x %r: %d vgprs, %d available" % (
+        partSizeM, partSizeN, scheduler.getNumVgpr(tiA, tiB, scaleTiA, scaleTiB), vgprBudget - vgprUsed))
+  if scheduler is None or (cutDim is not None and not fits):
+    # No schedule for the scale scheme decided for this kernel: an error, the
+    # kernel is not generated with another scheme.
+    raise OddScaleSchemeError(
+        "%s: no partition of the %ux%u MFMA tiles per wave serves the odd-tile scale scheme (%s); tried %s"
+        % (writer.states.kernelName, M, N,
+           ", ".join("\"%s\" on %s" % (scaleModeOf[t], t) for t in groupReadTensors) or "none",
+           "; ".join(refused)))
+  for dim, ti in enumerate((scaleTiA, scaleTiB)):
+    if ti is None:
+      continue
+    if ti.scaleMode == "modtile":
+      # the ownership is realised in the global-read rows by one path only
+      assert dim in writer.states.modTileGlobalReadDims, \
+          "%s: \"modtile\" on dimension %d, but its global read does not follow the ownership" % (writer.states.kernelName, dim)
+    ti.releaseScaleSpareVgpr(writer)
   scheduler.allocVgprTiles(writer, tiA, tiB,
                            scaleTileInfoA=scaleTiA, scaleTileInfoB=scaleTiB)
   dtileInfo = writer.states.d.tileInfo

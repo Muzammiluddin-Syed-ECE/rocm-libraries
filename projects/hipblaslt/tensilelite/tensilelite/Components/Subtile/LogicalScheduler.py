@@ -143,6 +143,14 @@ def _emitBodySetupBranch(module, loopBody, setupInsts, branch, hoist):
     module.add(branch)
 
 
+class ScheduleNotConverged(Exception):
+    """The register assignment of a schedule does not repeat within the unroll limit.
+
+    Raised for exactly that, so a caller trying partition candidates can tell
+    "this candidate has no schedule" from a failed assertion.
+    """
+
+
 class Pass(IntEnum):
     """Scheduler passes in dependency order.
 
@@ -321,7 +329,7 @@ class SchedulerConfig:
     # than 2 tiles, so further staging has to come from M.
     tailPartitionSizeM: int = 0
     # Scale tensors ('SA', 'SB') of an odd per-wave tile count that use the
-    # "perm" scheme (SubtileScaleEmit.requestedOddScaleMode): the local reads
+    # "perm" scheme (SubtileScaleEmit.oddScaleScheme): the local reads
     # are one aligned dword per tile pair, into the even tile's register, and a
     # ScaleFixOp rotates the bytes of a wave that starts mid-group before the
     # first MFMA that consumes them.  The granularity stays one register per
@@ -1120,8 +1128,8 @@ class LogicalScheduler:
         self._tail_freed_tile_ids: Dict[str, set] = {'A': set(), 'B': set(),
                                                      'SA': set(), 'SB': set()}
         self._kernel = None
-        # "perm" scale tensors this schedule cannot serve (see
-        # _attach_scale_fix_ops); the caller rebuilds without them.
+        # "perm" / "modtile" scale tensors this schedule cannot serve (see
+        # _attach_scale_fix_ops); such a schedule is not used.
         self.scalePermUnsupported: set = set()
 
     # ── Place LRs ─────────────────────────────────────────
@@ -1626,8 +1634,8 @@ class LogicalScheduler:
                 slot.mfma.vgpr_tile_maps = mfma_maps
             for lr, m in zip(slot.lrs, lr_maps):
                 lr.vgpr_tile_map = m
-        converged = self._assign_vgpr_tiles_free_list_pass(pad_short_partitions=True)
-        assert converged, "assign_vgpr_tiles did not converge after 8 unroll iterations"
+        if not self._assign_vgpr_tiles_free_list_pass(pad_short_partitions=True):
+            raise ScheduleNotConverged("assign_vgpr_tiles did not converge after 8 unroll iterations")
 
     def _assign_vgpr_tiles_free_list_pass(self, pad_short_partitions: bool) -> bool:
         """One attempt of the free-list allocation; False when it does not converge."""
