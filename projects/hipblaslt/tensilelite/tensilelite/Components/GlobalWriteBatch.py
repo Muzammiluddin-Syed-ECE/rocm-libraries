@@ -4751,12 +4751,22 @@ class GlobalWriteBatchWriter:
 
     permlane16 = getattr(self, "_permlane16Active", False)
 
-    # The coalesce is emitted monolithically: phase1 (the 8 converts) and phase2 (cross-lane
-    # assembly + the two coalesced stores) are aliases of `module`.  A convert-interleave that
-    # spreads the converts into a scheduling gap is possible future work; it is deliberately NOT
-    # scaffolded here, because emitting into separate phase modules without wiring them back into
-    # `module` would silently drop the body (and void the barrier assert at the end).
-    phase1Mod = phase2Mod = module
+    # Weave split: when a batchB pair is tracked (the fused full-tile arm under an active weave),
+    # emit the 8 converts into a Phase1 child module and the cross-lane assembly + the two
+    # coalesced stores into a Phase2 child, separated by a PlsinGap pre-seeded with a lookahead
+    # pair's terminal MFMAs (see the tail-assembly below).  LogicalScheduler's
+    # _interleaveStoreConvertIntoGapMfmas then spreads the Phase1 converts across those gap MFMAs
+    # -- the convert hides v_mfma_scale issue latency, the ds_read-in-main-loop analogue --
+    # exactly as the un-coalesced _emit16bitSubtilePairedStoreWoven path does.  The child names
+    # (16bitSubtileCoalescePhase1 / PlsinGap_ / 16bitSubtileCoalescePhase2) are the ones that
+    # rewriter already matches.  When NOT weaving (weavePairB is None) both phases alias `module`,
+    # so the emission stays byte-identical to the old monolith and flattens in the same order.
+    _weaveSplit = weavePairB is not None and self._weaveMode
+    if _weaveSplit:
+      phase1Mod = Module("16bitSubtileCoalescePhase1")
+      phase2Mod = Module("16bitSubtileCoalescePhase2")
+    else:
+      phase1Mod = phase2Mod = module
 
     def vc(sumIdx, vi):
       idx = sumIdx + vi - prefixOffset
@@ -4898,6 +4908,27 @@ class GlobalWriteBatchWriter:
     _captureCoalesceGap(weavePairB, "B", phase2Mod)
     phase2Mod.addComment1("DPP coalesce store 2: odd n-columns (quad_perm [1,1,3,3])")
     emitCoalescedStore(evenPerm=[1,1,3,3], oddPerm=[1,1,3,3], tag=f"odd-cols tt0={tt0}")
+
+    if _weaveSplit:
+      # Assemble Phase1 / convert-gap / Phase2 into `module`, mirroring
+      # _emit16bitSubtilePairedStoreWoven.  The gap is pre-seeded (idempotently) with the terminal
+      # MFMAs of a lookahead store-pair -- OTHER tiles' accumulators, never batchA's/batchB's
+      # ValuC slots, so the ValuC-reuse invariant above (the gap MFMAs must not write
+      # vCoalescePack=sumIdx0 / vCoalesceStoreData=sumIdx1 after the packs) still holds, exactly
+      # as it does for the un-coalesced woven path.  The rewriter later spreads Phase1's converts
+      # across these gap MFMAs; _interleaveStoreConvertIntoGapMfmas keeps Phase2 after them.
+      # An empty gap (no lookahead group, e.g. the last pairs) flattens Phase1 then Phase2 in the
+      # same order as the monolith -- byte-identical modulo the module nesting.
+      module.add(phase1Mod)
+      gap = Module(f"PlsinGap_pair{weavePairB}")
+      self._weaveEmitGroup(gap, weavePairB + self._weaveLookahead())
+      module.add(gap)
+      pairCapture = self._weaveCapturePair(weavePairB)
+      if pairCapture is not None:
+        phase1Items = list(phase1Mod.flatitems())
+        pairCapture["gap"] = gap
+        pairCapture["gapAnchor"] = phase1Items[-1] if phase1Items else None
+      module.add(phase2Mod)
 
     assert not any(isinstance(i, SBarrier) for i in module.flatitems()), \
       "DPP coalesce must be barrier-free (no s_barrier in the MFMA-interleaved store)"
