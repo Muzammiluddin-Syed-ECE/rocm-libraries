@@ -64,8 +64,11 @@ from ...Common import isMxf4SubtilePath
 #            realised in the global read (which rows a strip fetches), in the
 #            store addresses and in the edge guards; the LDS layout, the data
 #            local reads and the schedule are unchanged.  Kernels with a
-#            bf16 destination only; a schedule that reads the dimension's
-#            scales in pieces gets "pertile" instead.
+#            bf16 destination only.  A dimension "modtile" cannot serve
+#            (one wave, another destination, a schedule that reads its scales
+#            in pieces) continues with "perm", and with "pertile" where
+#            "perm" cannot serve it either; a one-tile dimension gets the
+#            one-tile "perm" variant unless its own switch is set.
 #
 # The mode is generator-internal and selected by TENSILE_ODD_SCALE_MODE
 # ("pertile" when unset); one value for both dimensions, or "<A>,<B>".
@@ -126,22 +129,43 @@ def scalePermSelector(parity: int) -> int:
   return SCALE_PERM_SEL_IDENTITY + parity * SCALE_PERM_SEL_DELTA
 
 
-def requestedOddScaleMode(kernel, dim: int) -> str:
-  """Mode requested for an odd MIWaveTile dimension (0 = M/A, 1 = N/B).
-
-  Returns "pertile" for anything the requested mode does not cover up front;
-  schedule-dependent limits are applied later by finalizeOddScaleMode.
-  """
-  waveTiles = int(kernel["MIWaveTile"][dim])
-  oneTile = (waveTiles == 1)
-  env, allowed = (ODD_SCALE_ONE_TILE_MODE_ENV, ("pertile", "perm", "bodies")) if oneTile else (ODD_SCALE_MODE_ENV, ODD_SCALE_MODES)
+def _oddScaleModeSetting(env: str, allowed, dim: int):
+  """Value of a mode switch for dimension dim, or None when the switch is not set."""
   raw = os.environ.get(env, "").strip().lower()
   if not raw:
-    return "pertile"
+    return None
   parts = [x.strip() for x in raw.split(",")]
   mode = parts[dim] if len(parts) > 1 else parts[0]
   if mode not in allowed or len(parts) > 2:
     raise ValueError("%s=%r: expected one of %s" % (env, raw, ", ".join(allowed)))
+  return mode
+
+
+def requestedOddScaleMode(kernel, dim: int) -> str:
+  """Mode requested for an odd MIWaveTile dimension (0 = M/A, 1 = N/B).
+
+  Returns the next mode of the fallback chain for anything the requested mode
+  does not cover up front; schedule-dependent limits are applied later by
+  finalizeOddScaleMode.
+
+  Fallback chain of a dimension that asked for "modtile":
+    3 or more tiles: "modtile" -> "perm" -> "pertile".  "perm" takes over
+      wherever "modtile" is refused here (single-wave dimension, destination
+      not bf16, PrefetchAcrossPersistent) or withdrawn by the schedule;
+      "perm" keeps its own schedule-dependent fallback to "pertile".
+    one tile: the one-tile "perm" variant, unless the one-tile switch is set
+      (an explicit one-tile setting always wins).
+  The other modes fall back to "pertile" directly.
+  """
+  waveTiles = int(kernel["MIWaveTile"][dim])
+  if waveTiles == 1:
+    mode = _oddScaleModeSetting(ODD_SCALE_ONE_TILE_MODE_ENV, ("pertile", "perm", "bodies"), dim)
+    if mode is None and _oddScaleModeSetting(ODD_SCALE_MODE_ENV, ODD_SCALE_MODES, dim) == "modtile":
+      mode = "perm"       # "modtile" as the main mode: aligned reads on one-tile dimensions too
+  else:
+    mode = _oddScaleModeSetting(ODD_SCALE_MODE_ENV, ODD_SCALE_MODES, dim)
+  if mode is None:
+    return "pertile"
   if waveTiles % 2 == 0:
     return "pertile"      # even tiles have no parity
   if isMxf4SubtilePath(kernel):
@@ -156,12 +180,14 @@ def requestedOddScaleMode(kernel, dim: int) -> str:
     # the single-tile path.  A schedule that cannot serve the mode is only
     # known after the global-read setup is emitted; the kernel is then
     # generated again with the dimension withdrawn (OddScaleModeWithdrawn).
+    # Either way the dimension continues with "perm", the other scheme with
+    # aligned reads.
     pt = kernel["ProblemType"]
     if int(kernel["MIWaveGroup"][dim]) < 2 or waveTiles < 3 \
         or not pt["DestDataType"].isBFloat16() or kernel.get("PrefetchAcrossPersistent"):
-      return "pertile"
+      return "perm"
     if _modTileWithdrawn[0] is kernel and dim in _modTileWithdrawn[1]:
-      return "pertile"    # the schedule reads this dimension's scales in pieces
+      return "perm"       # the schedule cannot serve "modtile" on this dimension
   return mode
 
 

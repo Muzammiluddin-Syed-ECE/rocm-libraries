@@ -13103,7 +13103,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     else:
       # "modtile" ownership of an odd MIWaveTile dimension has to be decided
       # before the schedule is known; a schedule that cannot serve it raises
-      # and the kernel is generated again with that dimension per-tile.
+      # and the kernel is generated again with that dimension on "perm"
+      # (requestedOddScaleMode; "perm" has its own fallback to per-tile reads).
       from .Components.Subtile.SubtileScaleEmit import OddScaleModeWithdrawn, resetModTileWithdrawn, \
         resetModTileDistInline
       withdrawn = set()
