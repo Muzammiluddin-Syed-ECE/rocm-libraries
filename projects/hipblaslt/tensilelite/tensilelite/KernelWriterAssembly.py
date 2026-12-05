@@ -20345,6 +20345,27 @@ class KernelWriterAssembly(KernelWriter):
   #   clamped           = min(validN_wave, waveGroupN)
   #   numValid16NBlocks = clamped >> 4
   ##############################################################################
+  def emitWaveIndex(self, kernel, module, dst, divide=1, modulo=None, src=None, divComment=None, modComment=None):
+    """sgpr dst = (wave id / divide) % modulo, the scalar index of this wave.
+
+    The wave id is lane 0's Serial >> log2(WavefrontSize): a wave's index
+    along M is id % MIWaveGroup[0], along N id / MIWaveGroup[0].  divide and
+    modulo are powers of two (modulo None: no reduction).  With src, an sgpr
+    that already holds the wave id, Serial is not read again.
+    """
+    assert divide & (divide - 1) == 0 and (modulo is None or modulo & (modulo - 1) == 0), (divide, modulo)
+    divShift = divide.bit_length() - 1
+    if src is None:
+      shift = int(kernel["WavefrontSize"]).bit_length() - 1 + divShift
+      module.add(VReadfirstlaneB32(dst=sgpr(dst), src=vgpr("Serial"), comment="lane 0 serial of this wave"))
+      module.add(SLShiftRightB32(dst=sgpr(dst), src=sgpr(dst), shiftHex=shift,
+                                 comment=divComment or ("waveId = serial >> %d" % shift if divide == 1
+                                                        else "waveId / %d = serial >> %d" % (divide, shift))))
+    elif divide > 1 or src != dst:
+      module.add(SLShiftRightB32(dst=sgpr(dst), src=sgpr(src), shiftHex=divShift, comment=divComment or "waveId / %d" % divide))
+    if modulo is not None:
+      module.add(SAndB32(dst=sgpr(dst), src0=sgpr(dst), src1=modulo - 1, comment=modComment or "waveId %% %d" % modulo))
+
   def _emitModTileGuard(self, kernel, edgeModule, dim, guard, tmpS):
     """ "modtile" ownership along dim: the valid rows / columns of this wave, in slot order, into sgpr `guard`.
 
@@ -20383,7 +20404,6 @@ class KernelWriterAssembly(KernelWriter):
   def _emitSubtileGuards(self, kernel, edgeModule):
     numWavesM     = kernel["MIWaveGroup"][0]
     numWavesN     = kernel["MIWaveGroup"][1]
-    log2numWavesM = int(log(numWavesM, 2))
     mBlockSize    = 16 if kernel["ProblemType"]["DestDataType"].isSingle() else 32
     mBlockShift   = int(log(mBlockSize, 2))
     waveGroupM    = kernel["MIWaveTile"][0] * kernel["MatrixInstM"]
@@ -20399,19 +20419,12 @@ class KernelWriterAssembly(KernelWriter):
     edgeModule.addComment1("UseSubtileImpl NonEdge guards: numValidD1Steps (MatrixInstM=%d) and numValid16NBlocks" % kernel["MatrixInstM"])
 
     # Read waveId once; extract M (lower bits) and N (upper bits) before AND destroys waveId.
-    waveSize = kernel["WavefrontSize"]
-    log2WaveSize = int(log(waveSize, 2))
-    edgeModule.add(VReadfirstlaneB32(dst=sgpr(tmpM), src=vgpr("Serial"),
-                                     comment="lane 0 serial of this wave"))
-    edgeModule.add(SLShiftRightB32(dst=sgpr(tmpM), src=sgpr(tmpM),
-                                   shiftHex=log2WaveSize, comment="waveId = serial >> %d" % log2WaveSize))
+    self.emitWaveIndex(kernel, edgeModule, tmpM)
     if numWavesN > 1:
-      edgeModule.add(SLShiftRightB32(dst=sgpr(tmpN), src=sgpr(tmpM),
-                                     shiftHex=log2numWavesM,
-                                     comment="waveIdN = waveId >> log2(numWavesM=%d)" % numWavesM))
-    # MIWaveGroup[0] is always a power of 2, so AND is correct for modulo.
-    edgeModule.add(SAndB32(dst=sgpr(tmpM), src0=sgpr(tmpM), src1=numWavesM - 1,
-                           comment="waveIdM = waveId & (numWavesM-1=%d)" % (numWavesM - 1)))
+      self.emitWaveIndex(kernel, edgeModule, tmpN, divide=numWavesM, src=tmpM,
+                         divComment="waveIdN = waveId >> log2(numWavesM=%d)" % numWavesM)
+    self.emitWaveIndex(kernel, edgeModule, tmpM, modulo=numWavesM, src=tmpM,
+                       modComment="waveIdM = waveId & (numWavesM-1=%d)" % (numWavesM - 1))
 
     # --- M guard ---
     # Each d1 step in the C-load batch corresponds to MatrixInstM rows.
@@ -22838,12 +22851,11 @@ class KernelWriterAssembly(KernelWriter):
     if not emitted:
       numWaves, waveTiles = modTileDim(self, dim)
       tile = kernel["MatrixInstM"] if dim == 0 else kernel["MatrixInstN"]
-      waveShift = int(log2(kernel["WavefrontSize"])) + (int(log2(kernel["MIWaveGroup"][0])) if dim == 1 else 0)
       what = "rows" if dim == 0 else "columns"
-      entry.add(VReadfirstlaneB32(dst=sgpr(sDist), src=vgpr("Serial"), comment="mod tile: this wave's first Serial"))
-      entry.add(SLShiftRightB32(dst=sgpr(sDist), src=sgpr(sDist), shiftHex=waveShift, comment="waveId along dim %u" % dim))
       if dim == 0:
-        entry.add(SAndB32(dst=sgpr(sDist), src0=sgpr(sDist), src1=numWaves - 1, comment="waveId0"))
+        self.emitWaveIndex(kernel, entry, sDist, modulo=numWaves)
+      else:
+        self.emitWaveIndex(kernel, entry, sDist, divide=kernel["MIWaveGroup"][0])
       distBase, distPerWave = modTileDistance(numWaves, waveTiles)
       entry.add(SMulI32(dst=sgpr(sDist), src0=sgpr(sDist), src1=distPerWave * tile, comment="w * (n-2) tiles"))
       entry.add(SSubU32(dst=sgpr(sDist), src0=distBase * tile, src1=sgpr(sDist),

@@ -698,10 +698,9 @@ def _grComputeSubtileOffsets_legacy(writer, module, tileInfo):
                      "the global read of %s needs one strip offset per tile, in an sgpr (strip %u of %u, %u rows, load ratio %s, %s)"
                      % (tc, regId, waveTiles, rowOffset, tileInfo.loadRatioGR, "sgpr" if rl.is_sgpr else "vgpr"))
       wavesPerPartition = int(2 * tileInfo.loadRatioGR)
-      shift = int(writer.states.kernel["WavefrontSize"]).bit_length() - 1 + wavesPerPartition.bit_length() - 1
       stmp = writer.sgprPool.checkOut(1, tag="_grComputeSubtileOffsets_legacy_modTile")
-      module.add(VReadfirstlaneB32(dst=sgpr(stmp), src=vgpr("Serial"), comment="%s: this wave's first Serial"%tc))
-      module.add(SLShiftRightB32(dst=sgpr(stmp), src=sgpr(stmp), shiftHex=hex(shift), comment="%s: LDS partition p of this wave"%tc))
+      writer.emitWaveIndex(writer.states.kernel, module, stmp, divide=wavesPerPartition,
+                           divComment="%s: LDS partition p of this wave"%tc)
       module.add(SMulI32(dst=sgpr(stmp), src0=sgpr(stmp), src1=hex(int(distPerWave * mmaRows * tileInfo.bpe)),
                          comment="%s: p * (n-2) tiles"%tc))
       module.add(SSubU32(dst=sgpr(stmp), src0=hex(int((distBase + waveTiles - 1) * mmaRows * tileInfo.bpe)), src1=sgpr(stmp),
