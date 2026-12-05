@@ -249,14 +249,16 @@ def oddScaleSchemes(kernel, kernelName: str = "") -> tuple:
 def modTileDim(writer, dim: int):
   """(waves, tiles per wave) when dimension dim of the kernel being written uses the "modtile" ownership, else None."""
   states = writer.states
-  if states.oddScaleScheme[dim] != "modtile":
+  # Shared store and global-read paths ask this for every kernel; a writer
+  # state without the decision is that of a kernel with no scheme.
+  if getattr(states, "oddScaleScheme", (None, None))[dim] != "modtile":
     return None
   return int(states.kernel["MIWaveGroup"][dim]), int(states.kernel["MIWaveTile"][dim])
 
 
 def usesGroupReadScaleScheme(writer) -> bool:
   """Does the kernel being written use a scheme other than the shipped per-tile reads on some dimension?"""
-  return any(scheme in GROUP_READ_SCALE_MODES for scheme in writer.states.oddScaleScheme)
+  return any(scheme in GROUP_READ_SCALE_MODES for scheme in getattr(writer.states, "oddScaleScheme", (None, None)))
 
 
 def modTileOwnedTiles(waves: int, waveTiles: int, wave: int):

@@ -39,7 +39,6 @@ def _writer():
         asmCaps={"HasTHModifier": True},  # a gfx1250-like scope/th store
         bpeCexternal=4,
         bpr=4,
-        oddScaleScheme=(None, None),
     )
     writer.chooseGlobalWrite = _Recorder()
     return writer

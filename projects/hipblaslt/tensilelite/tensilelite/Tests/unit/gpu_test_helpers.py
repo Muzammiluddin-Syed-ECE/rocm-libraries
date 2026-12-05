@@ -267,7 +267,6 @@ def create_writer(cfg, mi_wave_group=None, geometry=None, inst_k=32, bpe=2):
         regCaps={"MaxSgpr": 106, "MaxVgpr": 256, "PhysicalMaxVgpr": 512},
         archCaps={"LDSBankCount": 64, "LDSBankWidth": 4},
         subtileLdsSwizzle=True,
-        oddScaleScheme=(None, None),
     )
     # LDS layout: A subtiles followed by B subtiles, aligned to readSize
     writer.ldsStartOffsetA = 0

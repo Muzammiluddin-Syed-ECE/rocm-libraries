@@ -22788,12 +22788,13 @@ class KernelWriterAssembly(KernelWriter):
   # "modtile" ownership (odd MIWaveTile MX scales, SubtileScaleEmit): the last M
   # slot of wave w is tile W*(n-1)+w of the macrotile, which lies
   # (W-1)*(n-1) - w*(n-2) tiles past "pair-part base + the slot's static offset".
-  # The element stores and loads that address a slot as coord0-based register
-  # plus that static offset go through the two wrappers below, which move the
-  # address register by the per-wave distance for a mod-tile element and move
-  # it back afterwards: the float32 destination's stores, the loads of C and
-  # the Stream-K partials.  (The single-tile store of the 16-bit destinations
-  # builds its own address.)
+  # The subtile element stores of D / TD and loads of C address a slot as
+  # coord0-based register plus that static offset; their call sites in
+  # GlobalWriteBatch (_addStoreSlot, _readCSlot) move the address register by
+  # the per-wave distance for a mod-tile element around addStore / readInput
+  # (modTileStoreShift, modTileReadShift, modTileUnshift): the float32
+  # destination's stores and the loads of C.  (The single-tile store of the
+  # 16-bit destinations builds its own address.)
   ##############################################################################
   #
   # That distance, (W-1)*(n-1) - w*(n-2) tiles, depends only on the wave.  A
@@ -22879,9 +22880,8 @@ class KernelWriterAssembly(KernelWriter):
     module.add(VSubU32(dst=vgpr(addrVgprIdx), src0=vgpr(addrVgprIdx), src1=sgpr(sShift), comment="back to the pair part's address"))
     self.sgprPool.checkIn(tmpS)
 
-  def addStore(self, kernel, ss, tc: str, addrCalc, sumIdx, tmpS01, edge, elementIdx=None, batchIdx=None,
-               wsOffset=0, overrideAfterPrimerRows=0, comment="addStore", forceSlc: bool = False,
-               peerD: bool = False):
+  def modTileStoreShift(self, kernel, module, ss, tc: str, addrCalc):
+    """Before addStore of a subtile D / TD element: move its address onto the wave's mod tile; returns what modTileUnshift takes."""
     addrIdx, bytesPerRow = None, 0
     # Only where the slot is addressed as shared base + static offset; the
     # per-element (edge) form derives the address from the element's coord0,
@@ -22892,17 +22892,12 @@ class KernelWriterAssembly(KernelWriter):
       elif tc == 'TD':
         addrIdx = addrCalc.addrGSUSyncVgprs
         bytesPerRow = self.states.bpr * kernel["ProblemType"]["DestDataType"].numRegisters()
-    module = Module("addStore modtile %s" % tc)
-    shift = self._modTileAddrShift(kernel, module, addrCalc, addrIdx, bytesPerRow)
-    module.add(self._addStoreImpl(kernel, ss, tc, addrCalc, sumIdx, tmpS01, edge, elementIdx, batchIdx,
-                                  wsOffset, overrideAfterPrimerRows, comment, forceSlc, peerD))
-    self._modTileAddrUnshift(module, addrIdx, shift)
-    return module
+    return addrIdx, self._modTileAddrShift(kernel, module, addrCalc, addrIdx, bytesPerRow)
 
-  def readInput(self, kernel, ss, tc: str, dataType, addrCalc, vc0, data, gwvw, addr, tmpS01,
-                elementIdx=None, batchIdx=None, overrideAfterPrimerRows=0):
+  def modTileReadShift(self, kernel, module, ss, tc: str, dataType, addrCalc, addr):
+    """Before readInput of a subtile C element: move its address onto the wave's mod tile; returns what modTileUnshift takes."""
     addrIdx, bytesPerRow = None, 0
-    if kernel["BufferStore"] and kernel.get("UseSubtileImpl") and ss.optSingleColVgpr and tc not in ('E', 'Gate', 'WS'):
+    if kernel["BufferStore"] and kernel.get("UseSubtileImpl") and ss.optSingleColVgpr:
       addrIdx = addr
       if dataType == kernel["ProblemType"]["ComputeDataType"]:
         bytesPerRow = self.states.bpeCinternal
@@ -22910,14 +22905,14 @@ class KernelWriterAssembly(KernelWriter):
         bytesPerRow = self.states.bpr * kernel["ProblemType"]["DestDataType"].numRegisters()
       else:
         bytesPerRow = self.states.bpeCexternal
-    module = Module("readInput modtile %s" % tc)
-    shift = self._modTileAddrShift(kernel, module, addrCalc, addrIdx, bytesPerRow)
-    module.add(self._readInputImpl(kernel, ss, tc, dataType, addrCalc, vc0, data, gwvw, addr, tmpS01,
-                                   elementIdx, batchIdx, overrideAfterPrimerRows))
-    self._modTileAddrUnshift(module, addrIdx, shift)
-    return module
+    return addrIdx, self._modTileAddrShift(kernel, module, addrCalc, addrIdx, bytesPerRow)
 
-  def _addStoreImpl(self, kernel, ss, tc: str, addrCalc, sumIdx, tmpS01, edge, elementIdx=None, batchIdx=None,
+  def modTileUnshift(self, module, shifted):
+    """After the store / read: the address register back on the pair part."""
+    addrIdx, shift = shifted
+    self._modTileAddrUnshift(module, addrIdx, shift)
+
+  def addStore(self, kernel, ss, tc: str, addrCalc, sumIdx, tmpS01, edge, elementIdx=None, batchIdx=None,
                wsOffset=0, overrideAfterPrimerRows=0, comment="addStore", forceSlc: bool = False,
                peerD: bool = False):
     """
@@ -23079,9 +23074,8 @@ class KernelWriterAssembly(KernelWriter):
               addr0, addr1, globalOffset, soffset=wsOffset, \
               glc=isGlc, slc=isSlc, nt=isNT, dlc=isDlc, comment=comment, scope=scope, th=th, nv=nv))
     if tc == 'D' and not peerD and kernel["ProblemType"]["OutputPeerD"]:
-      # the address is the one of the store above ("modtile": already on the mod tile)
-      module.add(self._addStoreImpl(kernel, ss, tc, addrCalc, sumIdx, tmpS01, edge, elementIdx, batchIdx,
-                                    wsOffset, overrideAfterPrimerRows, comment + " (peer D)", forceSlc, peerD=True))
+      module.add(self.addStore(kernel, ss, tc, addrCalc, sumIdx, tmpS01, edge, elementIdx, batchIdx,
+                               wsOffset, overrideAfterPrimerRows, comment + " (peer D)", forceSlc, peerD=True))
     return module
 
   ##############################################################################
@@ -23089,8 +23083,8 @@ class KernelWriterAssembly(KernelWriter):
   ##############################################################################
   # readInput: global read into VGPRs for tc in {'C','E','WS', ...}.
   # CLS: elt0/batch0 still emit incrementToNextRow. C uses tmpS01+1 so D's primer is kept.
-  def _readInputImpl(self, kernel, ss, tc: str, dataType, addrCalc, vc0, data, gwvw, addr, tmpS01,
-                     elementIdx=None, batchIdx=None, overrideAfterPrimerRows=0):
+  def readInput(self, kernel, ss, tc: str, dataType, addrCalc, vc0, data, gwvw, addr, tmpS01,
+                elementIdx=None, batchIdx=None, overrideAfterPrimerRows=0):
     module = Module("read%sInput"%tc)
     bps = dataType.numBytes() * gwvw
     useBuffer = kernel["BufferStore"]

@@ -667,9 +667,10 @@ def test_decision_is_read_from_the_writer_state_not_the_environment(monkeypatch)
     assert SSE.modTileDim(writer, 0) == (2, 5) and SSE.usesGroupReadScaleScheme(writer)
     monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV)
     assert SSE.modTileDim(_writer(kernel), 0) is None and not SSE.usesGroupReadScaleScheme(_writer(kernel))
-    # nothing is swallowed: a writer without the decision is an error
-    with pytest.raises(AttributeError):
-        SSE.modTileDim(types.SimpleNamespace(states=types.SimpleNamespace(kernel=kernel)), 0)
+    # shared store paths ask for every kernel: a writer state without the decision (the
+    # hand-built states of unrelated tests) is that of a kernel with no scheme
+    bare = types.SimpleNamespace(states=types.SimpleNamespace())
+    assert SSE.modTileDim(bare, 0) is None and not SSE.usesGroupReadScaleScheme(bare)
 
 
 def test_modtile_chain_one_tile_dimension(monkeypatch):

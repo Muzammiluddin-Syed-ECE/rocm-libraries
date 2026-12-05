@@ -1326,11 +1326,9 @@ class GlobalWriteBatchWriter:
           # encodes the NEXT EMITTING elt's rowInc (look-ahead). Non-CLS:
           # `elementIdx` is unused and `_emitOverrideRows`==0 means no override.
           if self.kernel["GroupLoadStore"]:
-            loadInputCode.add(self.parentWriter.readInput(self.kernel, self.ss, 'C', self.kernel["ProblemType"]["DestDataType"], addrCalc, vc0, data, self.gwvw, addrCVgpr, self.tmpS01, elementIdx, self.batchIdx,
-                                                          overrideAfterPrimerRows=_emitOverrideRows))
+            loadInputCode.add(self._readCSlot(addrCalc, vc0, data, addrCVgpr, elementIdx, _emitOverrideRows))
           else:
-            module.add(self.parentWriter.readInput(self.kernel, self.ss, 'C', self.kernel["ProblemType"]["DestDataType"], addrCalc, vc0, data, self.gwvw, addrCVgpr, self.tmpS01, elementIdx, self.batchIdx,
-                                                  overrideAfterPrimerRows=_emitOverrideRows))
+            module.add(self._readCSlot(addrCalc, vc0, data, addrCVgpr, elementIdx, _emitOverrideRows))
           self.loadedDataBeta[dataBeta] = ceil(self.kernel["ProblemType"]["DestDataType"].numBytes() * self.ss.cfg.gwvw / 16)
           self.loadsBetaIssued += ceil(self.kernel["ProblemType"]["DestDataType"].numBytes() * self.gwvw / 16)
       self.betaLoadIssued.append(len(self.loadedDataBeta) * ceil(self.kernel["ProblemType"]["DestDataType"].numBytes() * self.ss.cfg.gwvw / 16))
@@ -2769,8 +2767,8 @@ class GlobalWriteBatchWriter:
               self.storesIssued += 1
         elif self.kernel["_GlobalAccumulation"] == "MultipleBufferSingleKernel":#GSUGSU
           # elt0/batch0 still forceinitrow0 when rowInc==0.
-          tmpStoreCode = self.parentWriter.addStore(self.kernel, self.ss, 'TD', addrCalc, sumIdx, self.tmpS01, self.edge, elementIdx, self.batchIdx,
-                                                   overrideAfterPrimerRows=_emitOverrideRows, comment="store TD not StoreRemapVectorWidth")
+          tmpStoreCode = self._addStoreSlot('TD', addrCalc, sumIdx, elementIdx, self.batchIdx,
+                                            overrideAfterPrimerRows=_emitOverrideRows, comment="store TD not StoreRemapVectorWidth")
           storeCodeModule.add(tmpStoreCode)
           self.storesIssued += 1
         else:
@@ -2799,9 +2797,9 @@ class GlobalWriteBatchWriter:
           # _emitOverrideRows reused from the top of this store loop (see _lookaheadRowInc).
           # An EDGE batch under fused A2A takes this path (is16bitSubtile requires not
           # self.edge), so it needs the same sc1 as the subtile path above.
-          tmpStoreCode = self.parentWriter.addStore(self.kernel, self.ss, 'D', addrCalc, sumIdx, self.tmpS01, self.edge, elementIdx, self.batchIdx,
-                                                   overrideAfterPrimerRows=_emitOverrideRows, comment="store D",
-                                                   forceSlc=fusedA2APushPass)
+          tmpStoreCode = self._addStoreSlot('D', addrCalc, sumIdx, elementIdx, self.batchIdx,
+                                            overrideAfterPrimerRows=_emitOverrideRows, comment="store D",
+                                            forceSlc=fusedA2APushPass)
           storeCodeModule.add(tmpStoreCode)
           if useAlign8:
             storeCodeModule.add(self.getEdgeMovInstType()(EXEC(), -1, "restore exec"))
@@ -2821,7 +2819,7 @@ class GlobalWriteBatchWriter:
           # Column Block Shape has been written to LDS
           # Now read back and write out to global memory
         else:
-          tmpStoreCode = self.parentWriter.addStore(self.kernel, self.ss, 'TD', addrCalc, sumIdx, self.tmpS01, self.edge, comment="store TD StoreRemapVectorWidth")
+          tmpStoreCode = self._addStoreSlot('TD', addrCalc, sumIdx, comment="store TD StoreRemapVectorWidth")
 
           if self.kernel["GroupLoadStore"]:
             storeCode.add(tmpStoreCode)
@@ -5159,6 +5157,34 @@ class GlobalWriteBatchWriter:
     if incs is None:
       incs = self.parentWriter.states.subtileDeferredSrdDIncs = []
     return incs
+
+  def _addStoreSlot(self, tc, addrCalc, sumIdx, elementIdx=None, batchIdx=None, **kwargs):
+    """parentWriter.addStore of a D / TD element; on a subtile kernel with the "modtile" ownership along M the address register is on the wave's mod tile for the store."""
+    writer = self.parentWriter
+    def store():
+      return writer.addStore(self.kernel, self.ss, tc, addrCalc, sumIdx, self.tmpS01, self.edge, elementIdx, batchIdx, **kwargs)
+    if modTileDim(writer, 0) is None:
+      return store()
+    module = Module("addStore modtile %s" % tc)
+    shifted = writer.modTileStoreShift(self.kernel, module, self.ss, tc, addrCalc)
+    module.add(store())
+    writer.modTileUnshift(module, shifted)
+    return module
+
+  def _readCSlot(self, addrCalc, vc0, data, addrCVgpr, elementIdx, overrideAfterPrimerRows):
+    """parentWriter.readInput of a C element, addressed like _addStoreSlot's store."""
+    writer = self.parentWriter
+    dataType = self.kernel["ProblemType"]["DestDataType"]
+    def read():
+      return writer.readInput(self.kernel, self.ss, 'C', dataType, addrCalc, vc0, data, self.gwvw, addrCVgpr, self.tmpS01,
+                              elementIdx, self.batchIdx, overrideAfterPrimerRows=overrideAfterPrimerRows)
+    if modTileDim(writer, 0) is None:
+      return read()
+    module = Module("readInput modtile C")
+    shifted = writer.modTileReadShift(self.kernel, module, self.ss, 'C', dataType, addrCalc, addrCVgpr)
+    module.add(read())
+    writer.modTileUnshift(module, shifted)
+    return module
 
   def _modTileVectorDelta(self, module, addrCalc, addrVgpr, dim):
     """Point an epilogue vector read (bias, ScaleAlphaVec) at a wave's mod tile.
