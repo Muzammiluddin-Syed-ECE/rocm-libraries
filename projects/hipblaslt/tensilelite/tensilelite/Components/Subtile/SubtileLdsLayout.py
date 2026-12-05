@@ -167,16 +167,13 @@ def computeLdsLayout(writer, kernel: dict) -> SubtileLdsLayout:
   return layout
 
 
-def _perTileScaleTailPad(writer, layout: SubtileLdsLayout) -> int:
-  """Bytes to allocate past the last LDS region for a per-tile scale read.
+def _oddTileScaleTailPad(writer, layout: SubtileLdsLayout) -> int:
+  """Bytes allocated past the last LDS region when it is the scale region of an odd dimension.
 
-  A per-tile scale ds_read_b32 (TileInfo.perTileScale) reads its dword one byte
-  late to rotate the second-half tile into byte 0, so the last lane of the last
-  swizzle group touches one byte past that group.  Inside LDS that byte is
-  never selected and harmless, but when the group ends exactly at the end of
-  the kernel's LDS allocation -- the last region is a scale region its groups
-  fill completely, in the upper double-buffer half -- the read is out of range
-  and returns 0 for the whole dword.  Keep one dword of allocation behind it.
+  One dword, when the region's swizzle groups fill it completely (the region
+  then ends exactly at the end of the kernel's LDS allocation, in the upper
+  double-buffer half).  No read touches it: the scale reads of an odd
+  dimension are aligned group dwords inside the region.
   """
   if not layout.offsets:
     return 0
@@ -184,7 +181,7 @@ def _perTileScaleTailPad(writer, layout: SubtileLdsLayout) -> int:
   if lastTc not in _MX_SCALE_OPERANDS:
     return 0
   ti = tileInfoOf(writer, lastTc)
-  if not getattr(ti, "perTileScale", False):
+  if not getattr(ti, "oddTileScale", False):
     return 0
   usedBytes = int(ti.lrGlobalSubtileGrid[0]) * int(ti.lrGlobalSubtileGrid[1]) * int(ti.lrSubtileSize)
   regionBytes = layout.totalSize - layout.offsets[lastTc]
@@ -204,7 +201,7 @@ def applyLdsLayout(writer, kernel: dict) -> SubtileLdsLayout:
     setattr(writer, _LDS_START_ATTR[tc], offset)
   writer.ldsTotalSize = layout.totalSize
 
-  kernel["LdsNumBytes"] = max(1, int(layout.totalSize * kernel["NumLdsBlk"])) + _perTileScaleTailPad(writer, layout)
+  kernel["LdsNumBytes"] = max(1, int(layout.totalSize * kernel["NumLdsBlk"])) + _oddTileScaleTailPad(writer, layout)
   if kernel["LdsNumBytes"] > writer.states.archCaps["DeviceLDS"]:
     writer.states.overflowedResources = _LDS_OVERFLOW_RESOURCE_CODE
   return layout

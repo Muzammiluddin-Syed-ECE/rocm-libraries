@@ -28,7 +28,7 @@ from rocisa.instruction import GlobalInv, GlobalWb, SAddCU32, SAddU32, SAndB32, 
 from rocisa.functions import scalarStaticDivideAndRemainder, sMagicDiv2, vectorStaticMultiply, BranchIfNotZero, scalarUInt24DivideAndRemainder, scalarUInt32DivideAndRemainder
 
 from .Subtile.SubtileLREmit import localReadResetOffsetsSubtile
-from .Subtile.SubtileScaleEmit import usesGroupReadScaleScheme
+from .Subtile.SubtileScaleEmit import hasOddScaleDim
 
 from ..Common import IsaVersion, print2, ceilDivide, log2, DataDirection
 from ..Common.Utilities import isMxf4SubtilePath, isSubtileSwizzledTensor
@@ -74,13 +74,13 @@ def _partialsStagingUnbiased(writer, kernel):
     The biased form (see the comments in writePartials / partialsWriteProcedure)
     shifts the staging window by the post-loop ValuC base, which can land on a D
     accumulator that spilled into the vgpr pool.  The unbiased form is scoped to
-    the MXF4 subtile path because the other UseSubtileImpl kernels ship against
-    the biased one.  A kernel generated with a non-default odd-tile scale mode
-    is not a shipped kernel and lays its loop registers out differently (the
-    registers freed below a spilled accumulator are exactly what the shifted
-    window then hits), so it takes the unbiased form as well.
+    the MXF4 subtile path and to the kernels with an odd MX scale dimension
+    (odd MIWaveTile): the other UseSubtileImpl kernels ship against the biased
+    one.  An odd dimension's scale registers are freed below a spilled
+    accumulator, which is exactly where the shifted window then lands, so those
+    kernels need the unbiased form.
     """
-    return isMxf4SubtilePath(kernel) or usesGroupReadScaleScheme(writer)
+    return isMxf4SubtilePath(kernel) or hasOddScaleDim(writer)
 
 
 def skKGranularity(kernel):

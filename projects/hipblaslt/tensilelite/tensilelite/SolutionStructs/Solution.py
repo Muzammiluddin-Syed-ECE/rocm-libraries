@@ -1536,8 +1536,8 @@ class Solution(collections.abc.Mapping):
       # mxfp8 kernels that cannot partition fall off the dual-period path (and are
       # then served by the DepthU=256 non-dual-period solution) instead of hitting
       # the prefetchNextPartition assertion in the scheduler.
-      # An odd MIWaveTile reads its scales per tile (granularity 1, see
-      # TileInfo.perTileScale), so an odd count >= 3 also splits in two.
+      # The scale reads of an odd MIWaveTile are placed per tile (granularity 1,
+      # see TileInfo.oddTileScale), so an odd count >= 3 also splits in two.
       def _dualPeriodDimCanPartition(t):
         return (t % 2 == 0 and t >= 4) or (t % 2 == 1 and t >= 3)
       dualPeriodMXFP8 = (
@@ -3137,13 +3137,14 @@ class Solution(collections.abc.Mapping):
         # sharing a scale dword is fixed at compile time.
         #
         # mxfp8 (8-bit-float A and B) also accepts an odd MIWaveTile.  A wave or
-        # workgroup can then start in the second half of a group, so each tile
-        # reads its own scale dword, byte-rotated so its half lands in byte 0,
-        # through address registers set up for the runtime start parity
-        # (TileInfo.perTileScale, lraTileAssignmentScaleSwizzled), on both the
-        # dual-period (DepthU=128) and single-period (DepthU=256) paths.  fp4/fp6
-        # stay even: the per-tile read is wired for the 8-bit-float data/GR
-        # geometry only and has not been ported to the 4-/6-bit packing.
+        # workgroup can then start in the second half of a group; the kernel
+        # reads the aligned group dwords and resolves that runtime start parity
+        # with one of two schemes (SubtileScaleEmit.oddScaleScheme), on both the
+        # dual-period (DepthU=128) and single-period (DepthU=256) paths.  What
+        # the schemes do not serve is rejected below, once the parameters they
+        # look at are derived (oddScaleSchemeRefusal).  fp4/fp6 stay even: the
+        # schemes are wired for the 8-bit-float data/GR geometry only and have
+        # not been ported to the 4-/6-bit packing.
         is8bitMX = (state["ProblemType"]["DataTypeA"].is8bitFloat()
                     and state["ProblemType"]["DataTypeB"].is8bitFloat())
         def _miWaveTileDimOk(d):
@@ -3964,6 +3965,21 @@ class Solution(collections.abc.Mapping):
     state["enableTDMB"] = bool(tdmInst & 0x02)
     state["enableTDMMetadata"] = bool(state["ProblemType"]["Sparse"] and not state["DirectToVgprSparseMetadata"] and tdmInst > 0)
 
+    # Odd MIWaveTile MX scale dimensions (admitted for mxfp8 above): reject what
+    # their scale schemes do not serve, with the predicate the kernel writer
+    # raises on, so that a library build skips the solution.  Asked here because
+    # it reads derived parameters (_ABTilePair*, PackedC1IndicesX,
+    # CompactLoopStore, enableTDM*).
+    if state.get("UseSubtileImpl"):
+      # Lazy import: Components/Subtile at module scope deadlocks the package load.
+      from ..Components.Subtile.SubtileScaleEmit import isOddScaleDim, oddScaleSchemeRefusal
+      for _dim in (0, 1):
+        _refusal = oddScaleSchemeRefusal(state, _dim) if isOddScaleDim(state, _dim) else None
+        if _refusal:
+          reject(state, printRejectionReason, "odd MIWaveTile=[%d, %d] MX scale: %s"
+                 % (state["MIWaveTile"][0], state["MIWaveTile"][1], _refusal))
+          return
+
     if tdmInst not in (0, 3):
       reject(state, printRejectionReason, "Currently TDMA and TDMB must be enabled simultaneously")
       return
@@ -4183,11 +4199,9 @@ class Solution(collections.abc.Mapping):
     if "ValidDepthU" in state:
       del state["ValidDepthU"]
 
-    # An odd MIWaveTile mxfp8 tile uses the per-tile scale read (scale LR
-    # granularity mn=1), which is emitted the same way on both the dual-period
-    # path (DepthU=128, PGR2) and the single-period path (e.g. DepthU=256): the
-    # byte-select reads one tile's scale, independent of the DepthU the data
-    # loop runs at.  No DepthU gate is applied here.
+    # The scale schemes of an odd MIWaveTile mxfp8 tile are emitted on both the
+    # dual-period path (DepthU=128, PGR2) and the single-period path (e.g.
+    # DepthU=256).  No DepthU gate is applied here.
 
     if state["A2ASubRounds"] > 1 \
         and state["DepthU"] * state["ProblemType"]["DataTypeB"].numBytes() % 128 != 0:

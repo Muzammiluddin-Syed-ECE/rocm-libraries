@@ -7,9 +7,9 @@ group, and the scale local read packs 2 tiles in M x 2 in K per VGPR
 (MXScaleLRGeometry.subtileShape = (2, 2)).  An even MIWaveTile keeps every wave
 and workgroup on a group boundary, so the tile pair sharing a dword is fixed at
 compile time.  With an odd MIWaveTile a wave or workgroup can start in the
-second half of a group, so mxfp8 reads one byte-rotated dword per tile through
-two address registers set up for the runtime start parity
-(TileInfo.perTileScale).
+second half of a group; mxfp8 reads the aligned group dwords and resolves that
+runtime start parity with one of two schemes (SubtileScaleEmit.oddScaleScheme;
+their structure is pinned in test_subtile_mxfp8_odd_scale_modes.py).
 
 These tests pin the contract:
   * odd MIWaveTile mxfp8 solutions VALIDATE on the dual-period path (DU128,
@@ -18,8 +18,8 @@ These tests pin the contract:
     scale emit); a tile whose data global read would start a wave mid-load
     stays rejected there.
   * a small even tile like [2,2] still does not take dual-period at DU128.
-  * the emitted assembly has the per-tile structure (one scale read per tile,
-    two address registers, the start-parity setup).
+  * the emitted assembly reads an odd dimension's scales as aligned group
+    dwords with the start-parity setup, and leaves an even dimension alone.
 """
 
 import copy
@@ -243,27 +243,27 @@ def test_odd_mxfp8_emits(_gp_gfx950, gfx950_iim, assembler, mi):
     _emit(gfx950_iim, assembler, mi)
 
 
-def test_per_tile_scale_structure_multi_wave(_gp_gfx950, gfx950_iim, assembler):
-    # MT160x128: 5 A tiles per wave, two waves in M -> per-wave start parity.
+def test_odd_scale_structure_multi_wave(_gp_gfx950, gfx950_iim, assembler):
+    # MT160x128: 5 A tiles per wave, two waves in M -> two pair dwords and the wave's mod tile, per-wave parity.
+    import re
     src = _emit(gfx950_iim, assembler, _ODD_M5_2W)
     reads = _scale_reads(src, "MXSA")
-    assert [(w, i) for w, i, _ in reads] == [("tile", i) for i in range(5)], reads
-    regs = {i: r for _, i, r in reads}
-    assert regs[0] == regs[2] == regs[4] and regs[1] == regs[3] and regs[0] != regs[1], regs
-    assert "wave starts in the 2nd half of a swizzle group" in src
+    assert [(w, i) for w, i, _ in reads] == [("group", 0), ("group", 1)], reads
+    assert len({r for _, _, r in reads}) == 1
+    modReads = set(re.findall(r"ds_read_b32 v\d+, (v\d+) offset:0\s*// scaleMXSA\[modtile,", src))
+    assert len(modReads) == 1 and modReads.isdisjoint({r for _, _, r in reads}), "the mod tile has its own address register"
     assert "sgprScaleByteOffMXSA" not in src
     # the even N dim keeps the pair-per-register path
     assert [w for w, _, _ in _scale_reads(src, "MXSB")] == ["group", "group"]
 
 
-def test_per_tile_scale_structure_single_wave(_gp_gfx950, gfx950_iim, assembler):
-    # MT80x128: 5 A tiles in one wave -> start parity is the workgroup parity.
+def test_odd_scale_structure_single_wave(_gp_gfx950, gfx950_iim, assembler):
+    # MT80x128: 5 A tiles in one wave -> three pair dwords; the start parity is the workgroup's.
     src = _emit(gfx950_iim, assembler, _ODD_M5_1W)
     reads = _scale_reads(src, "MXSA")
-    assert [(w, i) for w, i, _ in reads] == [("tile", i) for i in range(5)], reads
-    assert len({r for _, _, r in reads}) == 2
-    assert "workgroup starts in the 2nd half of a swizzle group" in src
-    assert "wave starts in the 2nd half of a swizzle group" not in src
+    assert [(w, i) for w, i, _ in reads] == [("group", i) for i in range(3)], reads
+    assert len({r for _, _, r in reads}) == 1
+    assert "sgprScaleByteOffMXSA" in src
 
 
 def test_even_tile_keeps_pair_scale_reads(_gp_gfx950, gfx950_iim, assembler):

@@ -128,7 +128,6 @@ from .SubtileScaleEmit import (
     globalReadDoScaleSubtile, localReadDoScaleSubtile,
     globalReadScalePtrUpdates, globalReadScaleSwizzledDTLInitCommonSgpr,
     emitSubtileScaleDsRead,
-    GROUP_READ_SCALE_MODES,
 )
 
 class ABGRTile:
@@ -623,20 +622,16 @@ class TileInfo:
       self.lrSubtileShape      = list(lr_cfg.subtileShape)
       self.lrLocalSubtileGrid  = [math.ceil(self.localMMATileGrid[0] / lr_cfg.subtileShape[0]),
                                    int(self.localMMATileGrid[1] / lr_cfg.subtileShape[1])]
-      # Per-tile scale read: an odd per-wave MMA-tile count means a wave (or a
-      # workgroup) can start in the second half of a 32-row scale swizzle group,
-      # so which two tiles share a scale dword depends on that start parity and
-      # cannot be fixed at compile time.  Each tile then reads its own dword,
-      # byte-rotated so its half sits in byte 0, through one of two address
-      # registers (even-numbered / odd-numbered tiles) that the setup code
-      # points at the right group and byte for the runtime parity.  Even counts
-      # keep the pair-per-register path unchanged.
-      self.perTileScale        = (kernel["MIWaveTile"][0 if isA else 1] % 2 == 1)
-      # How an odd dimension resolves the start parity: the kernel's one
-      # decision (SubtileScaleEmit.oddScaleSchemes, made in _initKernel).
-      # "pertile" is the per-tile read described above.
-      self.scaleMode           = writer.states.oddScaleScheme[0 if isA else 1] if self.perTileScale else "pertile"
-      if self.scaleMode is None:
+      # An odd per-wave MMA-tile count means a wave (or a workgroup) can start
+      # in the second half of a 32-row scale swizzle group, so which two tiles
+      # share a scale dword depends on that start parity and cannot be fixed at
+      # compile time.  Even counts keep the pair-per-register path.
+      self.oddTileScale        = (kernel["MIWaveTile"][0 if isA else 1] % 2 == 1)
+      # How an odd dimension resolves the start parity ("perm" or "modtile"):
+      # the kernel's one decision (SubtileScaleEmit.oddScaleSchemes, made in
+      # _initKernel).  None for an even dimension.
+      self.scaleMode           = writer.states.oddScaleScheme[0 if isA else 1] if self.oddTileScale else None
+      if self.oddTileScale and self.scaleMode is None:
         raise OddScaleSchemeError("%s: scale%s: no scale scheme decided for an odd dimension" % (writer.states.kernelName, tc))
       self.loadRatioGR         = 0
       self.numGRPerSubtile     = 1
@@ -828,10 +823,8 @@ class TileInfo:
     # should be managed by scale-specific alloc in SubtileScaleEmit.py
     if isinstance(self.geometry, MXScaleTilePair):
       self._sharedVgprGROffset = [writer.vgprPool.checkOut(1, tag="allocOffsetRegisters_sharedVgprGROffset")]
-      # Per-tile scale read with more than one tile per wave needs a second
-      # address register for the odd-numbered tiles (see perTileScale).
-      numLR = 2 if (self.perTileScale and int(self.localMMATileGrid[0]) > 1) else 1
-      if self.scaleMode in GROUP_READ_SCALE_MODES:
+      numLR = 1
+      if self.oddTileScale:
         # Aligned pair reads through one address register (+ its LDS swap) and a
         # persistent byte selector for the v_perm fix-up.
         numLR = 2 if self.scaleMode == "modtile" else 1   # modtile: pair part, mod tile
@@ -1474,8 +1467,10 @@ def mainLoop(writer, kernel):
   else:
     grBGran = ReadGranularity(mn=grMNB, k=grKB) if tiB.loadRatioGR <= 1.0 else ReadGranularity(mn=2*grMNB, k=grKB)
   def _scaleLRGran(ti):
-    # One scale read per tile in per-tile mode, else one per M-adjacent pair.
-    return ReadGranularity(mn=1 if ti.perTileScale else ti.lrSubtileShape[0], k=ti.lrSubtileShape[1])
+    # An odd dimension places its scale reads per tile (its pieces need not be
+    # whole pairs; registers go per pair, LogicalScheduler._reg_tile), an even
+    # one per M-adjacent pair.
+    return ReadGranularity(mn=1 if ti.oddTileScale else ti.lrSubtileShape[0], k=ti.lrSubtileShape[1])
   lrSAGran = _scaleLRGran(scaleTiA) if scaleTiA else None
   lrSBGran = _scaleLRGran(scaleTiB) if scaleTiB else None
   grSAGran = ReadGranularity(mn=scaleTiA.localMMATileGrid[0], k=scaleTiA.localMMATileGrid[1]) if scaleTiA else None
@@ -1581,7 +1576,7 @@ def mainLoop(writer, kernel):
   # dimension or it does not (LogicalScheduler.scalePermUnsupported); one that
   # does not is not a candidate.
   scaleModeOf = {t: ti.scaleMode for t, ti in (('SA', scaleTiA), ('SB', scaleTiB))
-                 if ti is not None and ti.perTileScale and ti.scaleMode in GROUP_READ_SCALE_MODES}
+                 if ti is not None and ti.oddTileScale}
   groupReadTensors = tuple(t for t in ('SA', 'SB') if t in scaleModeOf)
   # These schemes read one aligned dword per tile pair, so a partition boundary
   # must not split a pair: only cuts at an even tile are tried.  The

@@ -486,8 +486,8 @@ class SchedulerConfig:
 
         mn_M = max((g.mn for g in (self.lrA, self.lrSA) if g is not None), default=1)
         mn_N = max((g.mn for g in (self.lrB, self.lrSB) if g is not None), default=1)
-        # A per-tile scale read (lrS*.mn == 1, odd MIWaveTile) drops the pair alignment that the
-        # scale local read gives even MX tiles, so align those boundaries to the load width.
+        # The scale reads of an odd MIWaveTile dimension are placed per tile (lrS*.mn == 1), which drops
+        # the pair alignment the scale local read gives even MX tiles, so align those boundaries to the load width.
         align_M = int(self.grA.mn) if self.lrSA is not None and self.lrSA.mn == 1 else 1
         align_N = int(self.grB.mn) if self.lrSB is not None and self.lrSB.mn == 1 else 1
         self._partitionSizesM = self._normalize_partition_sizes(

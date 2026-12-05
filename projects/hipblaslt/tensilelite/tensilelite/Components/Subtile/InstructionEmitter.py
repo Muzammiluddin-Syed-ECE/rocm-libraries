@@ -207,9 +207,8 @@ class InstructionEmitter:
                 mShapeB = self.tileInfoMap['SB'].lrSubtileShape[0]
                 kShapeA = self.tileInfoMap['SA'].lrSubtileShape[1]
                 kShapeB = self.tileInfoMap['SB'].lrSubtileShape[1]
-                # Per-tile scale read already rotated the tile's byte to byte 0.
-                mSelA = 0 if self.tileInfoMap['SA'].perTileScale else (a % mShapeA)
-                mSelB = 0 if self.tileInfoMap['SB'].perTileScale else (b % mShapeB)
+                mSelA = a % mShapeA
+                mSelB = b % mShapeB
                 # ... and is in the even-tile byte order after the fix-up
                 if 'SA' in self._scalePermTensors:
                     mSelA = a % SCALE_SUBTILES_PER_GROUP
@@ -303,16 +302,6 @@ class InstructionEmitter:
                         scaleGroupIdx = 0
                         srcReg = ti.sharedVgprLROffset[1]
                         what = "modtile"
-                elif ti.perTileScale:
-                    # One dword per tile.  Even-numbered tiles read through
-                    # address register 0, odd-numbered through register 1; the
-                    # setup code (lraTileAssignmentScaleSwizzled) has pointed
-                    # each at the right swizzle group and byte for the runtime
-                    # start parity, so only the tile-pair index is static here.
-                    scaleGroupIdx = tileId // SCALE_SUBTILES_PER_GROUP
-                    groupKey = tileId
-                    srcReg = ti.sharedVgprLROffset[tileId % SCALE_SUBTILES_PER_GROUP]
-                    what = f"tile{tileId}"
                 else:
                     scaleGroupIdx = tileId // lrGran.mn
                     groupKey = scaleGroupIdx * lrGran.mn

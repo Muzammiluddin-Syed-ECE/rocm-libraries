@@ -16,7 +16,6 @@
 ################################################################################
 
 import math
-import os
 
 from rocisa.code import Module
 from rocisa.container import DSModifiers, MUBUFModifiers, vgpr, sgpr, mgpr
@@ -38,62 +37,39 @@ from .SubtileGeometry import GRTag_TLU1
 #
 # With an odd per-wave MMA-tile count n a wave (or the workgroup) can start in
 # the second half of a 32-row scale swizzle group.  p is that runtime parity.
+# An odd dimension reads the (n+1)/2 aligned group dwords of its tiles and
+# resolves p in one of two ways (oddScaleScheme):
 #
-#   pertile  one ds_read_b32 per tile, byte-rotated by the address, MFMA byte
-#            select fixed at 0.  n reads, half of them unaligned.
-#   perm     the (n+1)/2 aligned group reads G[0..(n-1)/2] of the wave, then one
-#            in-place v_perm_b32 per register, after which tile t uses register
-#            t//2 and byte t%2 + 2*phase for both parities (the even rule):
+#   perm     one in-place v_perm_b32 per register after the read, after which
+#            tile t uses register t//2 and byte t%2 + 2*phase for both
+#            parities (the rule of an even dimension):
 #              R[i] = perm(src0=R[i+1], src1=R[i], sel),  ascending i,
 #              sel  = SCALE_PERM_SEL_IDENTITY + p * SCALE_PERM_SEL_DELTA
 #            (selector byte 0..3 picks a byte of src1, 4..7 of src0; the last
 #            register uses itself as src0, its upper tile does not exist).
+#            A one-tile dimension (MIWaveTile 1) is the case of one register:
+#            R = perm(src0=R, src1=R, sel), which for p=1 swaps the two tiles'
+#            bytes ([b1, b0, b3, b2]) so the tile sits at bytes 0 and 2.
 #
 #   modtile  changes which tiles a wave owns in a dimension with W waves: wave
 #            w takes the (n-1) tiles from w*(n-1) on, whole swizzle groups that
 #            start on a group boundary, plus the single "mod" tile W*(n-1)+w;
 #            the mod tiles of all waves sit together at the end of the
 #            macrotile.  The pair part needs no parity handling at all; the
-#            mod tile's group dword is read aligned through a second address
-#            register and gets the one-register "perm" fix-up (waves with odd
-#            w own the second half of the shared group).  The ownership is
-#            realised in the global read (which rows a strip fetches), in the
-#            store addresses and in the edge guards; the LDS layout, the data
-#            local reads and the schedule are unchanged.  Destinations
-#            bf16, half and float32 (the stores verified with it); not on N
-#            for a problem type with an epilogue vector along N
-#            (_modTileRefusal).
+#            mod tile's group dword is read through a second address register
+#            and gets the one-register "perm" fix-up (waves with odd w own the
+#            second half of the shared group).  The ownership is realised in
+#            the global read (which rows a strip fetches), in the store
+#            addresses and in the edge guards; the LDS layout, the data local
+#            reads and the schedule are unchanged.
 #
-# The scheme of a dimension is a fixed function of the kernel and of two
-# generator-internal switches (oddScaleScheme below).  It is decided once per
-# kernel, before anything is emitted (KernelWriter._initKernel), and kept in
-# the writer's per-kernel state, states.oddScaleScheme; nothing revises it.  A
-# kernel whose schedule or registers cannot serve the decided scheme is an
-# error (OddScaleSchemeError), never another scheme.
-#
-#   TENSILE_ODD_SCALE_MODE ("pertile" when unset; one value for both
-#   dimensions, or "<A>,<B>") names the scheme of a dimension with 3 or more
-#   odd tiles per wave.  "modtile" stands for the rule
-#     several waves in the dimension  -> "modtile"
-#     one wave in the dimension       -> "perm"
-#     one tile per wave               -> the one-tile "perm" variant
-#
-#   TENSILE_ODD_SCALE_ONE_TILE_MODE (same syntax, values "pertile" and "perm")
-#   names the scheme of a one-tile dimension (MIWaveTile 1, the 16-wide
-#   tiles) and, where set, wins over the rule above.  Such a dimension has a
-#   single register and its "pertile" form is one read, byte-late for a start
-#   mid-group; it is switched separately so that it does not ride on the mode
-#   of the other dimension.  Its "perm" form is the general one with a single
-#   register: the aligned read, then R = perm(src0=R, src1=R, sel), which for
-#   p=1 swaps the two tiles' bytes ([b1, b0, b3, b2]) so the tile sits at
-#   bytes 0 and 2.
-ODD_SCALE_MODES = ("pertile", "perm", "modtile")
-# modes that read one aligned dword per tile pair
-GROUP_READ_SCALE_MODES = ("perm", "modtile")
-# modes of a one-tile dimension
-ODD_SCALE_ONE_TILE_MODES = ("pertile", "perm")
-ODD_SCALE_MODE_ENV = "TENSILE_ODD_SCALE_MODE"
-ODD_SCALE_ONE_TILE_MODE_ENV = "TENSILE_ODD_SCALE_ONE_TILE_MODE"
+# The scheme of a dimension is a fixed function of the kernel (oddScaleScheme),
+# decided once per kernel before anything is emitted (KernelWriter._initKernel)
+# and kept in the writer's per-kernel state, states.oddScaleScheme.  What the
+# schemes do not serve is refused by Solution validation with the same
+# predicate (oddScaleSchemeRefusal); a kernel whose schedule or registers
+# cannot serve its scheme is an error (OddScaleSchemeError), never another
+# scheme.
 SCALE_PERM_SEL_IDENTITY = 0x03020100
 SCALE_PERM_SEL_DELTA = 0x03010301
 
@@ -110,7 +86,7 @@ def modTileRequire(writer, condition, what: str):
   """A condition the code emitted for the "modtile" ownership relies on; when it does not hold, an error naming the kernel and `what` (the failure).
 
   What a kernel's parameters decide is refused before anything is emitted
-  (_modTileRefusal); this is for what only the emission knows.  Not an
+  (oddScaleSchemeRefusal); this is for what only the emission knows.  Not an
   assert: it has to hold under python -O as well.
   """
   if not condition:
@@ -122,20 +98,8 @@ def scalePermSelector(parity: int) -> int:
   return SCALE_PERM_SEL_IDENTITY + parity * SCALE_PERM_SEL_DELTA
 
 
-def _oddScaleModeSetting(env: str, allowed, dim: int):
-  """Value of a mode switch for dimension dim, or None when the switch is not set."""
-  raw = os.environ.get(env, "").strip().lower()
-  if not raw:
-    return None
-  parts = [x.strip() for x in raw.split(",")]
-  mode = parts[dim] if len(parts) > 1 else parts[0]
-  if mode not in allowed or len(parts) > 2:
-    raise ValueError("%s=%r: expected one of %s" % (env, raw, ", ".join(allowed)))
-  return mode
-
-
 def _modTileDestination(destDataType) -> bool:
-  """Destination types whose store paths address a wave's mod tile (and are verified with it)."""
+  """Destination types whose store paths address a wave's mod tile."""
   return destDataType.isBFloat16() or destDataType.isHalf() or destDataType.isSingle()
 
 
@@ -150,30 +114,29 @@ def _epilogueVectorDims(problemType) -> set:
 
 
 def _modTileRefusal(kernel, dim: int):
-  """Why dimension dim of this kernel cannot take the "modtile" ownership (a clause for the error), or None."""
+  """Why dimension dim of this kernel cannot take the "modtile" ownership (a clause for the message), or None."""
   pt = kernel["ProblemType"]
   # The store has to address the mod tile: the 16-bit destinations (bf16,
   # half) store the last odd tile through the single-tile path, which builds
   # the mod tile's address itself; the element stores of the float32
-  # destination, and every load of C, bias and ScaleAlphaVec, go through
-  # KernelWriterAssembly.addStore / readInput, which move the address onto
-  # the mod tile.  The 8-bit float destinations the problem types also allow
-  # have not been run with it.
+  # destination and the loads of C move the address onto the mod tile
+  # (GlobalWriteBatchWriter._addStoreSlot / _readCSlot).  The stores of the
+  # 8-bit float destinations do neither.
   dest = pt["DestDataType"]
   if not _modTileDestination(dest):
-    return "the \"modtile\" stores are only verified for the bf16, half and float32 destinations, not %s" % dest
+    return "the stores of the %s destination do not address a wave's mod tile (bf16, half and float32 do)" % dest
   # An epilogue vector indexed along a "modtile" dimension has to be read at
   # the mod tile's rows / columns.  Along M that is the address shift of
   # GlobalWriteBatch._modTileVectorDelta; along N there is no such shift (the
   # non-edge store reads the vector at "pair part + column offset", which is
-  # another wave's columns: wrong results on the GPU).
+  # another wave's columns).
   vectorDims = _epilogueVectorDims(pt)
   if dim == 1 and 1 in vectorDims:
     return ("the problem type reads an epilogue vector along N (UseBias=%s, UseScaleAlphaVec=%s, UseScaleAB=%s) and "
             "the read of a mod tile's columns is not implemented"
             % (pt.get("UseBias", 0), pt.get("UseScaleAlphaVec", 0), pt.get("UseScaleAB", 0)))
   if pt.get("UseScaleAB") == "Vector":
-    return "the ScaleAVec read of a mod tile (UseScaleAB=Vector) has not been run"
+    return "the ScaleAVec read of a mod tile (UseScaleAB=Vector) is not implemented"
   # The ownership is realised in the rows a global-read strip fetches, by the
   # row-major read with one offset register per strip
   # (SubtileGREmit._grComputeSubtileOffsets_legacy) and by nothing else.
@@ -192,41 +155,50 @@ def _modTileRefusal(kernel, dim: int):
   return None
 
 
-def oddScaleScheme(kernel, dim: int) -> str:
-  """Scale scheme of an odd MIWaveTile dimension (0 = M/A, 1 = N/B): a fixed function of the kernel and the switches.
+def isOddScaleDim(kernel, dim: int) -> bool:
+  """Is dimension dim (0 = M/A, 1 = N/B) an MX scale dimension of a subtile kernel with an odd per-wave tile count?"""
+  return bool(kernel.get("UseSubtileImpl")) and bool(kernel["ProblemType"].get("MXBlock%s" % "AB"[dim], 0)) \
+      and int(kernel["MIWaveTile"][dim]) % 2 == 1
 
-    switch value      tiles per wave   waves in the dimension   scheme
-    unset / pertile   any              any                      pertile
-    perm              3 or more        any                      perm
-    modtile           3 or more        2 or more                modtile
-    modtile           3 or more        1                        perm
-    modtile           1                any                      perm (the one-tile variant)
-  A one-tile dimension looks at the one-tile switch first, and at the main
-  switch only for "modtile" when its own is not set.  An even dimension has no
-  start parity and is "pertile" whatever the switches say.
+
+def _oddScaleRule(kernel, dim: int) -> str:
+  """The scheme the tile and wave counts of an odd scale dimension give.
+
+    tiles per wave   waves in the dimension   scheme
+    3 or more        2 or more                modtile
+    3 or more        1                        perm      (the mod tiles are what several waves share)
+    1                any                      perm      (the one-register form)
   """
-  waveTiles = int(kernel["MIWaveTile"][dim])
-  if waveTiles == 1:
-    mode = _oddScaleModeSetting(ODD_SCALE_ONE_TILE_MODE_ENV, ODD_SCALE_ONE_TILE_MODES, dim)
-    if mode is None and _oddScaleModeSetting(ODD_SCALE_MODE_ENV, ODD_SCALE_MODES, dim) == "modtile":
-      mode = "perm"
-  else:
-    mode = _oddScaleModeSetting(ODD_SCALE_MODE_ENV, ODD_SCALE_MODES, dim)
-  if mode is None or mode == "pertile" or waveTiles % 2 == 0:
-    return "pertile"
-  # Odd tiles are an mxfp8 feature (Solution validation); the MXFP4 path's
-  # deferred address setup and staged stores know nothing of these schemes.
+  return "modtile" if int(kernel["MIWaveTile"][dim]) >= 3 and int(kernel["MIWaveGroup"][dim]) >= 2 else "perm"
+
+
+def oddScaleSchemeRefusal(kernel, dim: int):
+  """Why the odd scale dimension dim of this kernel (or Solution state) cannot be generated, or None.
+
+  The one predicate of Solution validation (which rejects the solution) and of
+  oddScaleScheme (which raises).  It reads the kernel's parameters only, the
+  derived ones included (_ABTilePair*, enableTDM*, PackedC1IndicesX,
+  CompactLoopStore).
+  """
+  waveTiles, waves = int(kernel["MIWaveTile"][dim]), int(kernel["MIWaveGroup"][dim])
+  # Odd tiles are an mxfp8 feature; the MXFP4 path's deferred address setup
+  # and staged stores know nothing of these schemes.
   if isMxf4SubtilePath(kernel):
-    raise OddScaleSchemeError("the odd MIWaveTile scale scheme \"%s\" (dimension %d, %d tiles per wave) does not apply "
-                              "to the MXFP4 subtile path" % (mode, dim, waveTiles))
-  if mode == "modtile":
-    if int(kernel["MIWaveGroup"][dim]) < 2:
-      return "perm"       # the mod tiles are what several waves share
+    return ("the odd MIWaveTile scale schemes (dimension %d, %d tiles per wave) do not apply to the MXFP4 subtile path"
+            % (dim, waveTiles))
+  if _oddScaleRule(kernel, dim) == "modtile":
     refusal = _modTileRefusal(kernel, dim)
     if refusal:
-      raise OddScaleSchemeError("%s=modtile: dimension %d has %d tiles on %d waves, but %s"
-                                % (ODD_SCALE_MODE_ENV, dim, waveTiles, int(kernel["MIWaveGroup"][dim]), refusal))
-  return mode
+      return "dimension %d has %d tiles on %d waves, but %s" % (dim, waveTiles, waves, refusal)
+  return None
+
+
+def oddScaleScheme(kernel, dim: int) -> str:
+  """Scale scheme ("perm" or "modtile") of the odd scale dimension dim (0 = M/A, 1 = N/B): a fixed function of the kernel (_oddScaleRule)."""
+  refusal = oddScaleSchemeRefusal(kernel, dim)
+  if refusal:
+    raise OddScaleSchemeError(refusal)
+  return _oddScaleRule(kernel, dim)
 
 
 def oddScaleSchemes(kernel, kernelName: str = "") -> tuple:
@@ -235,13 +207,8 @@ def oddScaleSchemes(kernel, kernelName: str = "") -> tuple:
   The one decision of a kernel; KernelWriter._initKernel stores it in
   states.oddScaleScheme and everything else reads it from there.
   """
-  if not kernel.get("UseSubtileImpl"):
-    return (None, None)
-  pt = kernel["ProblemType"]
   try:
-    return tuple(oddScaleScheme(kernel, dim)
-                 if pt.get("MXBlock%s" % "AB"[dim], 0) and int(kernel["MIWaveTile"][dim]) % 2 == 1 else None
-                 for dim in (0, 1))
+    return tuple(oddScaleScheme(kernel, dim) if isOddScaleDim(kernel, dim) else None for dim in (0, 1))
   except OddScaleSchemeError as ex:
     raise OddScaleSchemeError("%s: %s" % (kernelName or "kernel", ex)) from ex
 
@@ -256,9 +223,9 @@ def modTileDim(writer, dim: int):
   return int(states.kernel["MIWaveGroup"][dim]), int(states.kernel["MIWaveTile"][dim])
 
 
-def usesGroupReadScaleScheme(writer) -> bool:
-  """Does the kernel being written use a scheme other than the shipped per-tile reads on some dimension?"""
-  return any(scheme in GROUP_READ_SCALE_MODES for scheme in getattr(writer.states, "oddScaleScheme", (None, None)))
+def hasOddScaleDim(writer) -> bool:
+  """Does the kernel being written have an odd MX scale dimension (one with a scheme)?"""
+  return any(scheme is not None for scheme in getattr(writer.states, "oddScaleScheme", (None, None)))
 
 
 def modTileOwnedTiles(waves: int, waveTiles: int, wave: int):
@@ -497,7 +464,7 @@ def _applyScaleWavePartitionLROffset(module, writer, kernel, ti_, waveId):
     module.add(VLShiftRightB32(dst=vgpr(tmp), shiftHex=int(math.log2(kernel["MIWaveGroup"][0])), src=vgpr(waveId), comment="scale%s: waveId / numWavesM"%tc))
 
   waveTiles = int(ti_.localMMATileGrid[0])
-  if ti_.perTileScale and kernel["MIWaveGroup"][index] > 1:
+  if ti_.oddTileScale and kernel["MIWaveGroup"][index] > 1:
     # Odd per-wave tile count with several waves in this dim: wave w starts at
     # tile w*waveTiles of the macrotile, i.e. in swizzle group (w*waveTiles)>>1
     # and in its second half when w*waveTiles is odd.  (The macrotile itself is
@@ -520,12 +487,9 @@ def _applyScaleWavePartitionLROffset(module, writer, kernel, ti_, waveId):
       writer.vgprPool.checkIn(tmp)
       writer.sgprPool.checkIn(tmpSgpr)
       return
-    if ti_.scaleMode == "pertile":
-      ti_._scaleParityVgpr = writer.vgprPool.checkOut(1, tag="_applyScaleWavePartitionLROffset_parity")
-    else:
-      # The parity goes into the selector register, which the group-read
-      # setup (_scaleGroupReadSetup) turns into the selector in place.
-      ti_._scaleParityVgpr = ti_._scalePermSelVgpr
+    # The parity goes into the selector register, which the group-read
+    # setup (_scaleGroupReadSetup) turns into the selector in place.
+    ti_._scaleParityVgpr = ti_._scalePermSelVgpr
     module.add(SMovB32(dst=sgpr(tmpSgpr), src=waveTiles, comment="scale%s: MMA tiles per wave"%tc))
     module.add(VMulLOU32(dst=vgpr(tmp), src0=sgpr(tmpSgpr), src1=vgpr(tmp), comment="scale%s: wave's first tile in the macrotile"%tc))
     module.add(VAndB32(dst=vgpr(ti_._scaleParityVgpr), src0=1, src1=vgpr(tmp), comment="scale%s: wave starts in the 2nd half of a swizzle group?"%tc))
@@ -593,52 +557,17 @@ def _lraTileAssignmentScaleSwizzled_legacy(writer, kernel):
   module.add(SMovB32(dst=sgpr(tmpSgpr), src=hex(writer.ldsStartOffsetMXSB), comment="scale: LDS offset for B scale"))
   module.add(VAddU32(dst=vgpr(tiB_.sharedVgprLROffset[0]), src0=vgpr(tiB_.sharedVgprLROffset[0]), src1=sgpr(tmpSgpr), comment="scaleB: +=LDS offset"))
   for ti_, start in ((tiA_, writer.ldsStartOffsetMXSA), (tiB_, writer.ldsStartOffsetMXSB)):
-    if ti_.perTileScale and ti_.scaleMode == "modtile":
+    if ti_.scaleMode == "modtile":
       # the mod tile's address: lane dword and region start as for the pair part
       vMod = ti_.sharedVgprLROffset[1]
       module.add(VAddU32(dst=vgpr(vMod), src0=vgpr(laneOffset), src1=vgpr(vMod), comment="scale%s mod tile: lrOffset = laneId * 4" % ti_.tc))
       module.add(SMovB32(dst=sgpr(tmpSgpr), src=hex(start), comment="scale%s: LDS offset" % ti_.tc))
       module.add(VAddU32(dst=vgpr(vMod), src0=vgpr(vMod), src1=sgpr(tmpSgpr), comment="scale%s mod tile: +=LDS offset" % ti_.tc))
   writer.vgprPool.checkIn(laneOffset)
-  # Per-tile scale read (odd per-wave tile count, see TileInfo.perTileScale).
-  # p = 1 when this wave's first tile is the second half of a 32-row swizzle
-  # group: a runtime wave parity when the dim has several waves, else the
-  # workgroup parity recorded by computeLoadSrd (ScaleByteOff).  Reading a
-  # scale dword one byte later rotates the second-half tile into byte 0, so
-  #   even-numbered tiles: address + p                  (same group, byte p)
-  #   odd-numbered tiles:  address + (p ? group : 1)    (next group byte 0, or byte 1)
-  # Applied before the swap value below so the XOR toggle keeps the offsets.
-  for ti_ in [tiA_, tiB_]:
-    if not ti_.perTileScale or ti_.scaleMode != "pertile":
-      continue
-    tc_ = ti_.tc
-    vE = ti_.sharedVgprLROffset[0]
-    vPar = getattr(ti_, "_scaleParityVgpr", None)
-    sPar = "ScaleByteOff%s" % tc_
-    assert (vPar is not None) != (sPar in writer.sgprs), "scale%s: exactly one start-parity source expected" % tc_
-    if len(ti_.sharedVgprLROffset) > 1:
-      vO = ti_.sharedVgprLROffset[1]
-      groupBytes = int(ti_.lrSubtileSize) * int(ti_.lrLocalSubtileGrid[1])
-      module.add(VAddU32(dst=vgpr(vO), src0=vgpr(vE), src1=1, comment="scale%s odd tiles: byte 1 of the same group (p=0)" % tc_))
-      if vPar is not None:
-        vtmp = writer.vgprPool.checkOut(1, tag="_lraTileAssignmentScaleSwizzled_oddAdj")
-        module.add(SMovB32(dst=sgpr(tmpSgpr), src=groupBytes - 1, comment="scale%s: group bytes - 1" % tc_))
-        module.add(VMulLOU32(dst=vgpr(vtmp), src0=sgpr(tmpSgpr), src1=vgpr(vPar), comment="scale%s: p * (group - 1)" % tc_))
-        module.add(VAddU32(dst=vgpr(vO), src0=vgpr(vO), src1=vgpr(vtmp), comment="scale%s odd tiles: byte 0 of the next group (p=1)" % tc_))
-        writer.vgprPool.checkIn(vtmp)
-      else:
-        module.add(SMulI32(dst=sgpr(tmpSgpr), src0=sgpr(sPar), src1=groupBytes - 1, comment="scale%s: p * (group - 1)" % tc_))
-        module.add(VAddU32(dst=vgpr(vO), src0=vgpr(vO), src1=sgpr(tmpSgpr), comment="scale%s odd tiles: byte 0 of the next group (p=1)" % tc_))
-    if vPar is not None:
-      module.add(VAddU32(dst=vgpr(vE), src0=vgpr(vE), src1=vgpr(vPar), comment="scale%s even tiles: += p (byte-rotated LR)" % tc_))
-      writer.vgprPool.checkIn(vPar)
-      ti_._scaleParityVgpr = None
-    else:
-      module.add(VAddU32(dst=vgpr(vE), src0=vgpr(vE), src1=sgpr(sPar), comment="scale%s even tiles: += p (byte-rotated LR)" % tc_))
   module.add(SMovB32(dst=sgpr(tmpSgpr), src=writer.ldsTotalSize, comment="scale: total LDS size for swap"))
   for ti_ in [tiA_, tiB_]:
-    if ti_.perTileScale and ti_.scaleMode != "pertile":
-      continue
+    if ti_.oddTileScale:
+      continue     # set up with its start parity below
     for i in range(len(ti_.sharedVgprLROffset)):
       vgprId     = ti_.sharedVgprLROffset[i]
       vgprSwapId = ti_.sharedVgprLROffsetSwap[i]
@@ -646,18 +575,22 @@ def _lraTileAssignmentScaleSwizzled_legacy(writer, kernel):
       module.add(VXorB32(dst=vgpr(vgprSwapId), src0=vgpr(vgprId), src1=vgpr(vgprSwapId), comment="scale%s: LR swap"%ti_.tc))
   writer.sgprPool.checkIn(tmpSgpr)
   for ti_ in [tiA_, tiB_]:
-    if ti_.perTileScale and ti_.scaleMode != "pertile":
+    if ti_.oddTileScale:
       module.add(_scaleGroupReadSetup(writer, ti_))
   return module
 
 
 def _scaleGroupReadSetup(writer, ti_):
-  """Parity setup and LDS swap of an odd scale dimension read by aligned group dwords ("perm", "modtile").
+  """Parity setup and LDS swap of an odd scale dimension ("perm", "modtile").
+
+  p = 1 when the wave's first tile (the mod tile under "modtile") is the
+  second half of a 32-row swizzle group: a runtime wave parity when the
+  dimension has several waves, else the workgroup parity recorded by
+  computeLoadSrd (ScaleByteOff).
 
   Uses no scratch register: constants go through the dimension's own swap
   register, which is written last.
   """
-  assert ti_.scaleMode in GROUP_READ_SCALE_MODES, "scale%s: unhandled odd scale mode %s" % (ti_.tc, ti_.scaleMode)
   module = Module("scale%s: start-parity setup" % ti_.tc)
   tc_ = ti_.tc
   vSwapE = ti_._sharedVgprLROffsetSwap[0]

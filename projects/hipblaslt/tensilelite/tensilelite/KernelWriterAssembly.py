@@ -6022,8 +6022,8 @@ class KernelWriterAssembly(KernelWriter):
             # of a 32-row swizzle group when WG is odd.  The global read stays
             # at the GROUP base (floor above) and so is in bounds exactly like
             # an even tile's; the parity is recorded here and applied on the
-            # LDS side (lraTileAssignmentScaleSwizzled), which points each
-            # tile's scale ds_read_b32 at the group and byte that hold it.
+            # LDS side (lraTileAssignmentScaleSwizzled), which builds the byte
+            # selector of the scale fix-up from it.
             module.add(SAndB32(dst=sgpr("ScaleByteOff%s"%tc), src0=sgpr(tP["wg"]), src1=1,
                                comment="%s: workgroup starts in the 2nd half of a swizzle group? (LR parity)"%tc))
           if isPreShuffledAB:
