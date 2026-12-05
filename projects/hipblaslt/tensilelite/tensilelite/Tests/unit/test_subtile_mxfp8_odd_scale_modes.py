@@ -1256,6 +1256,45 @@ def test_perm_kernel_holds_no_mod_tile_distance(_gp_gfx950, gfx950_iim, assemble
 
 
 # ---------------------------------------------------------------------------
+# LDS: the scale region of an odd dimension needs no allocation behind it
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("mi,over,tc", [
+    ([16, 16, 128, 1, 1, 4, 7, 1, 1], {}, "MXSB"),        # 7 tiles on one wave: 4 swizzle groups fill the region
+    ([16, 16, 128, 1, 1, 7, 7, 1, 1], {}, "MXSB"),
+    ([16, 16, 128, 1, 1, 2, 15, 2, 1], _DU256, "MXSB"),   # 15 tiles on one wave: 8 groups
+])
+def test_odd_scale_region_ends_at_the_lds_allocation(_gp_gfx950, gfx950_iim, assembler, monkeypatch, mi, over, tc):
+    """The aligned group reads end inside the scale region, so the LDS allocation ends with the last region.
+
+    (The per-tile read of PR #16692 read one byte late and kept a dword behind a region its groups fill.)
+    """
+    import tensilelite.Components.Subtile.SubtileLdsLayout as SL
+    import tensilelite.KernelWriter as KW
+    seen = []
+    real = SL.applyLdsLayout
+    def apply(writer, kernel):
+        layout = real(writer, kernel)
+        ti = SL.tileInfoOf(writer, tc)
+        seen.append((layout, int(kernel["LdsNumBytes"]), int(kernel["NumLdsBlk"]),
+                     int(ti.lrGlobalSubtileGrid[0]), int(ti.lrGlobalSubtileGrid[1]) * int(ti.lrSubtileSize)))
+        return layout
+    for module in (SL, KW):
+        if getattr(module, "applyLdsLayout", None) is real:
+            monkeypatch.setattr(module, "applyLdsLayout", apply)
+    src = _emit(gfx950_iim, assembler, mi, **over)
+    layout, ldsNumBytes, numLdsBlk, groups, groupBytes = seen[-1]
+    assert max(layout.offsets, key=layout.offsets.get) == tc, "the case is the last region"
+    regionBytes = layout.totalSize - layout.offsets[tc]
+    assert groups * groupBytes == regionBytes, "the case is a region its swizzle groups fill"
+    # nothing is allocated behind the last region ...
+    assert ldsNumBytes == layout.totalSize * numLdsBlk
+    assert re.search(r"^\s*\.amdhsa_group_segment_fixed_size %u\b" % ldsNumBytes, src, re.M)
+    # ... and the highest group dword the kernel reads is the region's last group
+    sc, _ = _scale_path(src, tc)
+    assert sc.modAddr is None and sc.offsets[-1] == (groups - 1) * groupBytes
+
+
+# ---------------------------------------------------------------------------
 # The partition the main loop is scheduled with
 # ---------------------------------------------------------------------------
 def _partition_of(monkeypatch, gfx950_iim, assembler, mi, **over):
