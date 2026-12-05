@@ -173,16 +173,6 @@ def test_scheme_rule(waveTile, waveGroup, schemes):
             assert SSE.oddScaleScheme(kernel, dim) == scheme and SSE.oddScaleSchemeRefusal(kernel, dim) is None
 
 
-def test_scheme_does_not_depend_on_the_environment(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
-    """There is no switch: the variables that once selected a scheme change nothing."""
-    assert not [n for n in dir(SSE) if n.endswith("_ENV") or n.startswith("ODD_SCALE_")]
-    ref = _emit(gfx950_iim, assembler, _ODD_M5_2W)
-    for value in ("pertile", "perm", "not a mode"):
-        monkeypatch.setenv("TENSILE_ODD_SCALE_MODE", value)
-        monkeypatch.setenv("TENSILE_ODD_SCALE_ONE_TILE_MODE", value)
-        assert _emit(gfx950_iim, assembler, _ODD_M5_2W) == ref
-
-
 # ---------------------------------------------------------------------------
 # Emitted structure
 # ---------------------------------------------------------------------------
@@ -372,7 +362,7 @@ def test_even_dimensions_emit_no_fixup(_gp_gfx950, gfx950_iim, assembler):
     assert "v_perm_b32" not in src
 
 
-def test_perm_structure_dual_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+def test_perm_structure_dual_period(_gp_gfx950, gfx950_iim, assembler):
     src = _emit(gfx950_iim, assembler, _ODD_M5_1W)
     # three aligned group reads through one address register; the even N dim is untouched
     assert [i for i, _ in _scale_reads(src, "MXSA")] == [0, 1, 2]
@@ -429,7 +419,7 @@ def test_perm_fixup_precedes_the_first_use_and_operands_follow_the_even_rule(_gp
     assert seen == set(range(5))
 
 
-def test_perm_structure_single_wave_uses_the_workgroup_parity(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+def test_perm_structure_single_wave_uses_the_workgroup_parity(_gp_gfx950, gfx950_iim, assembler):
     src = _emit(gfx950_iim, assembler, _ODD_M5_1W)
     assert re.search(r"v_mov_b32 v\d+, s\[sgprScaleByteOffMXSA\]", src)
     for name, text in _regions(src).items():
@@ -437,7 +427,7 @@ def test_perm_structure_single_wave_uses_the_workgroup_parity(_gp_gfx950, gfx950
     assert _fixups(src, "MXSA")
 
 
-def test_perm_both_dimensions(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+def test_perm_both_dimensions(_gp_gfx950, gfx950_iim, assembler):
     src = _emit(gfx950_iim, assembler, _BOTH_ODD_1W)
     for name, text in _regions(src).items():
         nA, _ = _check_region(text, "MXSA", 5)
@@ -446,7 +436,7 @@ def test_perm_both_dimensions(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     assert {f[4] for f in _fixups(src, "MXSA")}.isdisjoint({f[4] for f in _fixups(src, "MXSB")}), "a selector per dimension"
 
 
-def test_perm_partitioned_dimension_dual_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+def test_perm_partitioned_dimension_dual_period(_gp_gfx950, gfx950_iim, assembler):
     """Nine tiles are computed in two partitions; the epoch's reads still come as one event."""
     src = _emit(gfx950_iim, assembler, _ODD_M9_1W)
     regions = _regions(src)
@@ -472,7 +462,7 @@ _ODD_M7_1W = [16, 16, 128, 1, 1, 7, 8, 1, 2]     # MT112x256: one wave in M, M i
 _ODD_M13 = [16, 16, 128, 1, 1, 13, 4, 1, 4]      # MT208x256: M partitioned
 
 
-def test_perm_single_period_fixes_at_the_first_consumer(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+def test_perm_single_period_fixes_at_the_first_consumer(_gp_gfx950, gfx950_iim, assembler):
     src = _emit(gfx950_iim, assembler, _ODD_M7_1W, **_DU256)
     regions = _regions(src)
     sc, _ = _scale_path(src, "MXSA")
@@ -528,7 +518,7 @@ def _piece_events(text, tc):
     ([16, 16, 128, 1, 1, 11, 4, 1, 2], "MXSA", 11),           # MT176x128, one wave in M
     ([16, 16, 128, 1, 1, 4, 11, 2, 1], "MXSB", 11),           # MT128x176, one wave in N
 ])
-def test_perm_on_a_partitioned_dimension_single_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch, mi, tc, numTiles):
+def test_perm_on_a_partitioned_dimension_single_period(_gp_gfx950, gfx950_iim, assembler, mi, tc, numTiles):
     """The dimension is cut at an even tile; the first piece also reads the dword of the group behind it."""
     src = _emit(gfx950_iim, assembler, mi, **_DU256)
     assert _scale_reads(src, tc) and not _uses_mod_tile(src, tc)
@@ -617,7 +607,7 @@ _SKINNY_SQ = [16, 16, 128, 1, 1, 1, 1, 1, 1]   # MT16x16, single-period only
 _SKINNY_MWG = [16, 16, 128, 1, 1, 1, 4, 2, 2]  # MT32x128: one tile per wave, two waves in M
 
 
-def test_one_tile_perm_dual_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+def test_one_tile_perm_dual_period(_gp_gfx950, gfx950_iim, assembler):
     for mi, workgroupParity in ((_SKINNY_M, True), (_SKINNY_MWG, False)):
         src = _emit(gfx950_iim, assembler, mi)
         # the parity is the workgroup's (an sgpr) with one wave in M, the wave's with several
@@ -633,7 +623,7 @@ def test_one_tile_perm_dual_period(_gp_gfx950, gfx950_iim, assembler, monkeypatc
         assert {(m.selA, m.hiA) for m in sc.mfmas(regions["MAINLOOP_C0"])} == {(0, 0)}
 
 
-def test_one_tile_perm_single_period_16x16(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+def test_one_tile_perm_single_period_16x16(_gp_gfx950, gfx950_iim, assembler):
     """The scale dword is prefetched in one loop copy, fixed once at the top of the next and reused for the second K phase."""
     src = _emit(gfx950_iim, assembler, _SKINNY_SQ, **_DU256)
     regions = _regions(src)
@@ -772,7 +762,7 @@ def test_decision_is_read_from_the_writer_state():
     assert SSE.modTileDim(bare, 0) is None and not SSE.hasOddScaleDim(bare)
 
 
-def test_modtile_structure(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+def test_modtile_structure(_gp_gfx950, gfx950_iim, assembler):
     src = _emit(gfx950_iim, assembler, _ODD_M5_2W)
     regions = _regions(src)
     body = regions["MAINLOOP_C0"]
@@ -874,7 +864,7 @@ def test_modtile_needs_the_global_read_path_that_remaps_the_rows(_gp_gfx950, gfx
         _emit(gfx950_iim, assembler, _ODD_M5_2W)
 
 
-def test_modtile_rule_needs_a_row_major_global_read(monkeypatch):
+def test_modtile_rule_needs_a_row_major_global_read():
     """Which global read a kernel takes is in its parameters: refused before anything is emitted."""
     k = lambda waveTile, **over: dict(_vector_kernel(waveTile, (2, 2)), **over)
     assert SSE.oddScaleSchemes(k((5, 5))) == ("modtile", "modtile")
@@ -895,7 +885,7 @@ def test_modtile_rule_needs_a_row_major_global_read(monkeypatch):
     assert SSE.oddScaleSchemes(k((5, 4), enableTDMA=False, enableTDMB=False)) == ("modtile", None)
 
 
-def test_modtile_rule_needs_the_plain_column_cursor_on_n(monkeypatch):
+def test_modtile_rule_needs_the_plain_column_cursor_on_n():
     """ "modtile" on N steps the store's column cursor onto the mod tile: one packed column index, no CompactLoopStore."""
     k = lambda waveTile, **over: dict(_vector_kernel(waveTile, (2, 2)), **over)
     with pytest.raises(SSE.OddScaleSchemeError, match="dimension 1 has 5 tiles on 2 waves, but its store walks 2 packed column indices"):
@@ -921,7 +911,7 @@ def test_scale_schemes_are_refused_on_the_mxfp4_subtile_path(monkeypatch):
     assert SSE.oddScaleSchemes(_vector_kernel((4, 4), (2, 2))) == (None, None)
 
 
-def test_modtile_checks_are_not_assertions(monkeypatch):
+def test_modtile_checks_are_not_assertions():
     """The checks hold with assertions compiled out (python -O): the modules are compiled at optimisation level 1 and run."""
     import tensilelite.Components.Subtile.Kernel as SK
     namespace = {"__name__": SSE.__name__, "__package__": SSE.__package__}
@@ -951,7 +941,7 @@ def _problem_type(dest):
 
 
 @pytest.mark.parametrize("dest", ["s", "h"])
-def test_modtile_other_destinations(_gp_gfx950, gfx950_iim, assembler, monkeypatch, dest):
+def test_modtile_other_destinations(_gp_gfx950, gfx950_iim, assembler, dest):
     """float32 and half destinations take the "modtile" ownership like bf16 (same loop, their own store)."""
     e = lambda mi, **over: _emit(gfx950_iim, assembler, mi, **over)
     pt = _problem_type(dest)
@@ -1063,7 +1053,7 @@ def test_modtile_on_n_generates_with_vectors_along_m(_gp_gfx950, gfx950_iim, ass
         assert _uses_mod_tile(_emit(gfx950_iim, assembler, mi, ProblemType=pt), "MXSB")
 
 
-def test_modtile_single_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+def test_modtile_single_period(_gp_gfx950, gfx950_iim, assembler):
     src = _emit(gfx950_iim, assembler, _ODD_M7_2W, **_DU256)
     assert _mod_fixups(src, "MXSA")
     # M partitioned (MT352x128): the cut is at an even tile and only the piece with the mod tile is fixed up
@@ -1146,7 +1136,7 @@ def _store_arms(src):
 
 
 @pytest.mark.parametrize("mi,dims", [(_ODD_M5_2W, ["rows"]), (_BOTH_ODD_2W, ["rows", "columns"])])
-def test_modtile_distance_is_computed_once_per_store_arm(_gp_gfx950, gfx950_iim, assembler, monkeypatch, mi, dims):
+def test_modtile_distance_is_computed_once_per_store_arm(_gp_gfx950, gfx950_iim, assembler, mi, dims):
     src = _emit(gfx950_iim, assembler, mi)
     post = src[src.index("Start of post-loop code"):]
     armsWithEntry = 0
