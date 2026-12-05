@@ -23,7 +23,7 @@ from rocisa.instruction import (
     BufferLoadB128,
     DSLoadB32,
     SAddCU32, SAddU32, SSubU32, SLShiftLeftB32, SMovB32, SMulI32, SNop, SXorB32,
-    VAddU32, VAndB32, VMulLOU32, VReadfirstlaneB32, VXorB32,
+    VAddU32, VAndB32, VMovB32, VMulLOU32, VReadfirstlaneB32, VXorB32,
     VLShiftLeftB32, VLShiftRightB32,
 )
 
@@ -350,7 +350,19 @@ def _lraTileAssignmentScaleSwizzled_legacy(writer, kernel):
       else:
         module.add(SMulI32(dst=sgpr(tmpSgpr), src0=sgpr(sPar), src1=groupBytes - 1, comment="scale%s: p * (group - 1)" % tc_))
         module.add(VAddU32(dst=vgpr(vO), src0=vgpr(vO), src1=sgpr(tmpSgpr), comment="scale%s odd tiles: byte 0 of the next group (p=1)" % tc_))
-    if vPar is not None:
+    if __import__("os").environ.get("TENSILE_SCALE_PAIR_PROBE") == "2" and len(ti_.sharedVgprLROffset) > 1:  # PROBE, do not commit: odd-tile address reg becomes the v_perm selector
+      assert vPar is not None, "probe 2 handles multi-wave dims only"
+      vSel = ti_.sharedVgprLROffset[1]
+      module.add(SMovB32(dst=sgpr(tmpSgpr), src=hex(0x03010301), comment="PROBE scale%s: selector delta for mid-group waves" % tc_))
+      module.add(VMulLOU32(dst=vgpr(vSel), src0=sgpr(tmpSgpr), src1=vgpr(vPar), comment="PROBE scale%s: p * delta" % tc_))
+      module.add(SMovB32(dst=sgpr(tmpSgpr), src=hex(0x03020100), comment="PROBE scale%s: identity byte selector" % tc_))
+      module.add(VAddU32(dst=vgpr(vSel), src0=vgpr(vSel), src1=sgpr(tmpSgpr), comment="PROBE scale%s: v_perm selector" % tc_))
+    if __import__("os").environ.get("TENSILE_SCALE_PAIR_PROBE") == "4" and len(ti_.sharedVgprLROffset) > 1:  # PROBE, do not commit: per-tile reads, all at aligned addresses (timing only)
+      module.add(VAddU32(dst=vgpr(ti_.sharedVgprLROffset[1]), src0=vgpr(vE), src1=0, comment="PROBE scale%s odd tiles: aligned" % tc_))
+    if __import__("os").environ.get("TENSILE_SCALE_PAIR_PROBE") in ("1", "2", "4"):  # PROBE, do not commit: aligned reads for every wave
+      if vPar is not None:
+        writer.vgprPool.checkIn(vPar); ti_._scaleParityVgpr = None
+    elif vPar is not None:
       module.add(VAddU32(dst=vgpr(vE), src0=vgpr(vE), src1=vgpr(vPar), comment="scale%s even tiles: += p (byte-rotated LR)" % tc_))
       writer.vgprPool.checkIn(vPar)
       ti_._scaleParityVgpr = None
@@ -363,6 +375,8 @@ def _lraTileAssignmentScaleSwizzled_legacy(writer, kernel):
       vgprSwapId = ti_.sharedVgprLROffsetSwap[i]
       module.add(VAddU32(dst=vgpr(vgprSwapId), src0=vgpr(vgprId), src1=sgpr(tmpSgpr), comment="scale%s: LR swap"%ti_.tc))
       module.add(VXorB32(dst=vgpr(vgprSwapId), src0=vgpr(vgprId), src1=vgpr(vgprSwapId), comment="scale%s: LR swap"%ti_.tc))
+      if __import__("os").environ.get("TENSILE_SCALE_PAIR_PROBE") == "2" and i == 1:  # PROBE, do not commit: the selector must not toggle with the LDS half
+        module.add(VMovB32(dst=vgpr(vgprSwapId), src=0, comment="PROBE scale%s: selector has no swap"%ti_.tc))
   writer.sgprPool.checkIn(tmpSgpr)
   return module
 

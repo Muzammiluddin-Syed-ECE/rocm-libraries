@@ -199,6 +199,16 @@ class InstructionEmitter:
                 # Per-tile scale read already rotated the tile's byte to byte 0.
                 mSelA = 0 if self.tileInfoMap['SA'].perTileScale else (a % mShapeA)
                 mSelB = 0 if self.tileInfoMap['SB'].perTileScale else (b % mShapeB)
+                if __import__("os").environ.get("TENSILE_SCALE_PAIR_PROBE") == "1":  # PROBE, do not commit: parity-0 pair body
+                    if self.tileInfoMap['SA'].perTileScale:
+                        scaleAVgpr = getattr(self, '_probeReg', {}).get(('SA', (a // 2) * 2), scaleAVgpr); mSelA = a % 2
+                    if self.tileInfoMap['SB'].perTileScale:
+                        scaleBVgpr = getattr(self, '_probeReg', {}).get(('SB', (b // 2) * 2), scaleBVgpr); mSelB = b % 2
+                if __import__("os").environ.get("TENSILE_SCALE_PAIR_PROBE") == "2":  # PROBE, do not commit: pair reads + v_perm fix-up, even operand rule
+                    if self.tileInfoMap['SA'].perTileScale:
+                        scaleAVgpr = next(iter(self.vgprTilesSA[tile_maps['SA'][a] - ((a - a // 2) if __import__("os").environ.get("TENSILE_SCALE_READ2") == "1" else (a % 2))])); mSelA = a % 2
+                    if self.tileInfoMap['SB'].perTileScale:
+                        scaleBVgpr = next(iter(self.vgprTilesSB[tile_maps['SB'][b] - ((b - b // 2) if __import__("os").environ.get("TENSILE_SCALE_READ2") == "1" else (b % 2))])); mSelB = b % 2
                 sAsel = mSelA + mShapeA * (scalePhase % kShapeA)
                 sBsel = mSelB + mShapeB * (scalePhase % kShapeB)
             else:
@@ -272,6 +282,8 @@ class InstructionEmitter:
             for tileId in range(placement.tiles.tileId_start, placement.tiles.tileId_end, lrGran.mn):
                 kGroupIdx = k_start // ti.lrSubtileShape[1]
                 numKGroups = ti.lrLocalSubtileGrid[1]
+                if ti.perTileScale and __import__("os").environ.get("TENSILE_SCALE_PAIR_PROBE") in ("1", "2") and tileId % 2 == 1:
+                    continue  # PROBE, do not commit: odd tiles share the even tile's dword
                 if ti.perTileScale:
                     # One dword per tile.  Even-numbered tiles read through
                     # address register 0, odd-numbered through register 1; the
@@ -289,11 +301,53 @@ class InstructionEmitter:
                     what = f"group{scaleGroupIdx}"
                 dsOffset = int(ti.lrSubtileSize) * (scaleGroupIdx * numKGroups + kGroupIdx)
                 vdst = next(iter(vgprTilesScale[tile_map[groupKey]]))
+                if ti.perTileScale and __import__("os").environ.get("TENSILE_SCALE_PAIR_PROBE") == "2" and __import__("os").environ.get("TENSILE_SCALE_READ2") == "1":
+                    vdst = next(iter(vgprTilesScale[tile_map[groupKey] - tileId // 2]))  # PROBE: packed group registers
+                self.__dict__.setdefault('_probeReg', {})[(tensor, tileId)] = vdst  # PROBE, do not commit
+                if (__import__("os").environ.get("TENSILE_SCALE_READ2") == "1"
+                        and (not ti.perTileScale or __import__("os").environ.get("TENSILE_SCALE_PAIR_PROBE") == "2")
+                        and getattr(self.config, 'dualPeriodScale', False)):
+                    # PROBE, do not commit: collect the epoch's group reads, emit them two per instruction below
+                    self.__dict__.setdefault('_probeR2', {}).setdefault(tensor, []).append((vdst, srcReg, dsOffset, what))
+                    continue
                 module.add(DSLoadB32(
                     dst=vgpr(vdst),
                     src=vgpr(srcReg),
                     ds=DSModifiers(offset=dsOffset),
                     comment=f"scale{tc}[{what},K={placement.tiles.subIterK_start}]: load 4B from LDS"))
+            _nT = self.config.numMFMATilesM if tensor == 'SA' else self.config.numMFMATilesN
+            _pend = getattr(self, '_probeR2', {}).get(tensor)
+            if _pend and placement.tiles.tileId_end >= _nT:
+                # PROBE, do not commit: ds_read2_b32 for register-adjacent groups (offsets in dwords, at most 255)
+                from rocisa.instruction import DSLoad2B32
+                _pend.sort()
+                i = 0
+                while i < len(_pend):
+                    r0, b0, o0, w0 = _pend[i]
+                    if (r0 % 2 == 0 and i + 1 < len(_pend) and _pend[i + 1][0] == r0 + 1 and _pend[i + 1][1] == b0
+                            and o0 % 4 == 0 and _pend[i + 1][2] % 4 == 0 and max(o0, _pend[i + 1][2]) // 4 <= 255):
+                        module.add(DSLoad2B32(dst=vgpr(r0, 2), src=vgpr(b0),
+                                              ds=DSModifiers(na=2, offset0=o0 // 4, offset1=_pend[i + 1][2] // 4),
+                                              comment=f"PROBE scale{tc}[{w0}+{_pend[i + 1][3]}]: two groups per read"))
+                        i += 2
+                    else:
+                        module.add(DSLoadB32(dst=vgpr(r0), src=vgpr(b0), ds=DSModifiers(offset=o0),
+                                             comment=f"scale{tc}[{w0}]: load 4B from LDS"))
+                        i += 1
+                self._probeR2[tensor] = []
+            if __import__("os").environ.get("TENSILE_SCALE_PAIR_PROBE") == "2" and tensor == 'SB' and placement.tiles.tileId_end >= self.config.numMFMATilesN:
+                # PROBE, do not commit: all scale reads of the epoch are issued; rotate mid-group waves' bytes
+                from rocisa.instruction import VPermB32
+                module.add(SWaitCnt(dscnt=0, vlcnt=-1, vscnt=-1, comment="PROBE: scale reads back before fix-up"))
+                for T, nT in (('SA', self.config.numMFMATilesM), ('SB', self.config.numMFMATilesN)):
+                    tiT = self.tileInfoMap[T]
+                    if not tiT.perTileScale or len(tiT.sharedVgprLROffset) < 2:
+                        continue
+                    regs = [self._probeReg[(T, t)] for t in range(0, nT, 2)]
+                    for i, r in enumerate(regs):
+                        nxt = regs[i + 1] if i + 1 < len(regs) else r
+                        module.add(VPermB32(dst=vgpr(r), src0=vgpr(nxt), src1=vgpr(r), src2=vgpr(tiT.sharedVgprLROffset[1]),
+                                            comment=f"PROBE scale{T} group{i}: parity byte fix-up"))
         return list(module.flatitems())
 
     def emit_gr(self, placement, unroll_iter=0):
