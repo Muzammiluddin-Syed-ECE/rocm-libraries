@@ -1653,7 +1653,7 @@ def mainLoop(writer, kernel):
 
   # The first candidate that fits the registers; the last one built when none
   # does (the register overflow is then reported where it happens).
-  scheduler, fits, refused = None, False, []
+  scheduler, chosen, fits, refused = None, None, False, []
   for partSizeM, partSizeN in candidates:
     try:
       candidate = buildSchedule(partSizeM, partSizeN)
@@ -1667,7 +1667,7 @@ def mainLoop(writer, kernel):
       refused.append("%r x %r: its scale reads do not serve %s" % (
           partSizeM, partSizeN, ", ".join("\"%s\" on %s" % (scaleModeOf[t], t) for t in sorted(candidate.scalePermUnsupported))))
       continue
-    scheduler = candidate
+    scheduler, chosen = candidate, (partSizeM, partSizeN)
     if fitsBudget(scheduler):
       fits = True
       break
@@ -1681,6 +1681,10 @@ def mainLoop(writer, kernel):
         % (writer.states.kernelName, M, N,
            ", ".join("\"%s\" on %s" % (scaleModeOf[t], t) for t in groupReadTensors) or "none",
            "; ".join(refused)))
+  # What was chosen and what was passed over on the way, for whoever asks why
+  # a kernel has the cut it has (a passed-over candidate leaves no other trace).
+  writer.states.subtilePartition = chosen
+  writer.states.subtilePartitionsPassedOver = tuple(refused)
   for dim, ti in enumerate((scaleTiA, scaleTiB)):
     if ti is None:
       continue

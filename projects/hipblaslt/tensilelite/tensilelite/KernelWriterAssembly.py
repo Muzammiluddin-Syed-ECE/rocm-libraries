@@ -22117,6 +22117,10 @@ class KernelWriterAssembly(KernelWriter):
 
     maxVgprs, occupancy = self.setOccupancy(kernel)
 
+    # "modtile": the sgprs that hold the mod tile's per-wave distance for this
+    # store arm, taken before the batches are sized from the sgprs that are left.
+    self.modTileDistHold()
+
     ss = StoreState(self, kernel, gwvw, edge, beta, atomic, element,
                     vectorDataTypes, dim=factorDim,
                     emitGateResidual=emitGateResidual)
@@ -22800,19 +22804,23 @@ class KernelWriterAssembly(KernelWriter):
   # That distance, (W-1)*(n-1) - w*(n-2) tiles, depends only on the wave.  A
   # store arm (one globalWriteElementBatch) computes it once per modtile
   # dimension, in rows / columns, into an sgpr it holds to the end of the arm
-  # (modTileDistBegin / modTileDistEnd); the uses scale it (bytes per row,
+  # (modTileDistHold / modTileDistBegin / modTileDistEnd); the uses scale it (bytes per row,
   # strides) into their own scratch.  The entry code is only emitted for an arm
   # that uses the distance.  This is the only form: a store arm that cannot
   # hold the sgpr within the budget is an error (OddScaleSchemeError).
   ##############################################################################
-  def modTileDistBegin(self, kernel, module):
-    """Store-arm entry: reserve the distance sgprs and the place their computation goes."""
+  def modTileDistHold(self):
+    """Store-arm entry, before the batches are sized: take the distance sgprs.
+
+    The store sizes its batches from the sgprs left under the cap
+    (StoreState), so the hold has to be in the pool by then: an arm that
+    cannot spare it is this error, not a batch that overflows later.
+    """
     assert not self.states.modTileDist, "store arms do not nest"
     for dim in (0, 1):
       if modTileDim(self, dim) is None:
         continue
       entry = Module("modTileDist%u" % dim)
-      module.add(entry)
       before = self.sgprPool.size()
       try:
         sDist = self.sgprPool.checkOut(1, "modTileDist%u" % dim, preventOverflow=False)
@@ -22825,6 +22833,11 @@ class KernelWriterAssembly(KernelWriter):
             "%s: \"modtile\" on dimension %u: holding the mod-tile distance for a store arm needs %u sgprs, the limit is %u"
             % (self.states.kernelName, dim, self.sgprPool.size(), self.states.regCaps["MaxSgpr"]))
       self.states.modTileDist[dim] = [sDist, entry, False]
+
+  def modTileDistBegin(self, kernel, module):
+    """Store-arm entry: the place the computation of the held distances goes."""
+    for dim in sorted(self.states.modTileDist):
+      module.add(self.states.modTileDist[dim][1])
 
   def modTileDistEnd(self):
     for sDist, _, _ in self.states.modTileDist.values():

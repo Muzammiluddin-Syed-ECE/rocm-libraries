@@ -1163,35 +1163,80 @@ def test_modtile_distance_sgpr_over_budget_is_an_error(_gp_gfx950, gfx950_iim, a
 
     # Every sgpr up to the cap is in use when a store arm asks for the distance
     # register: holding it grows the pool past MaxSgpr.
-    real = KWA.KernelWriterAssembly.modTileDistBegin
+    real = KWA.KernelWriterAssembly.modTileDistHold
     passes = []
-    def tight(self, kernel, module):
+    def tight(self):
         passes.append(self.states.kernelName)
         cap = self.states.regCaps["MaxSgpr"]
         fill = []
         while self.sgprPool.size() < cap or self.sgprPool.available() > 0:
             fill.append(self.sgprPool.checkOut(1, "fill", preventOverflow=False))
         try:
-            real(self, kernel, module)
+            real(self)
         finally:
             for f in fill:
                 self.sgprPool.checkIn(f)
-    monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistBegin", tight)
+    monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistHold", tight)
     with pytest.raises(SSE.OddScaleSchemeError) as err:
         _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
     assert len(passes) == 1, "no second generation pass"
     msg = str(err.value)
     assert passes[0] in msg and '"modtile" on dimension 0' in msg and "holding the mod-tile distance for a store arm needs" in msg
     # and the same kernel is generated as before when the pool has room
-    monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistBegin", real)
+    monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistHold", real)
     assert _emit(gfx950_iim, assembler, _BOTH_ODD_2W) == hoisted
+
+
+def test_modtile_distance_hold_is_taken_before_the_batches_are_sized(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    """The store sizes its batches from the sgprs left under the cap, so the hold is in the pool by then.
+
+    With exactly as many sgprs left as the hold needs, the arm is generated (the batch is sized from what
+    remains); with one fewer the kernel fails with the scheme's error, not with a batch that overflows.
+    """
+    import tensilelite.KernelWriterAssembly as KWA
+    import tensilelite.AsmStoreState as ASS
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    real = KWA.KernelWriterAssembly.modTileDistHold
+    order = []
+    def hold(self):
+        order.append("hold")
+        real(self)
+        order.append(sorted(self.states.modTileDist))
+    realInit = ASS.StoreState.__init__
+    def storeState(self, writer, *args, **kwargs):
+        order.append("size")
+        return realInit(self, writer, *args, **kwargs)
+    monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistHold", hold)
+    monkeypatch.setattr(ASS.StoreState, "__init__", storeState)
+    _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
+    arms = [order[i:i + 3] for i in range(0, len(order), 3)]
+    assert arms and all(arm == ["hold", [0, 1], "size"] for arm in arms), arms
+
+    def leave(spare):
+        def tight(self):
+            cap = self.states.regCaps["MaxSgpr"]
+            fill = []
+            while self.sgprPool.size() < cap - spare or self.sgprPool.available() > spare:
+                fill.append(self.sgprPool.checkOut(1, "fill", preventOverflow=False))
+            try:
+                real(self)
+            finally:
+                for f in fill:
+                    self.sgprPool.checkIn(f)
+        return tight
+    monkeypatch.setattr(ASS.StoreState, "__init__", realInit)
+    monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistHold", leave(1))
+    with pytest.raises(SSE.OddScaleSchemeError, match='"modtile" on dimension 1: holding the mod-tile distance for a store arm needs'):
+        _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
+    monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistHold", leave(2))
+    assert "held for this store arm" in _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
 
 
 def test_modtile_distance_is_not_available_outside_a_store_arm(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     """There is no recompute-at-each-use form to fall into."""
     import tensilelite.KernelWriterAssembly as KWA
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
-    monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistBegin", lambda self, kernel, module: None)
+    monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistHold", lambda self: None)
     with pytest.raises(AssertionError, match="mod-tile distance of dimension 0 used outside a store arm"):
         _emit(gfx950_iim, assembler, _ODD_M5_2W)
 
@@ -1203,3 +1248,99 @@ def test_modtile_distance_hold_does_not_touch_the_other_modes(_gp_gfx950, gfx950
         else:
             monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, mode)
         assert "mod tile" not in _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
+
+
+# ---------------------------------------------------------------------------
+# The partition the main loop is scheduled with
+# ---------------------------------------------------------------------------
+def _partition_of(monkeypatch, gfx950_iim, assembler, mi, mode, **over):
+    """(chosen partition, candidates passed over) of the kernel's main loop, from the writer's state.
+
+    The partition is chosen when the loop is scheduled; whether the rest of the kernel (the store) then fits
+    this test template's registers is not what is pinned here, so a later error code is let through.
+    """
+    import tensilelite.KernelWriterAssembly as KWA
+    seen = []
+    real = KWA.KernelWriterAssembly.kernelBodySubtile
+    def body(self, *args, **kwargs):
+        try:
+            return real(self, *args, **kwargs)
+        finally:
+            seen.append((self.states.subtilePartition, self.states.subtilePartitionsPassedOver))
+    with monkeypatch.context() as m:
+        m.setattr(KWA.KernelWriterAssembly, "kernelBodySubtile", body)
+        try:
+            _emit_with(m, gfx950_iim, assembler, mi, mode, None, **over)
+        except AssertionError as ex:
+            assert "codegen failed (err=-2)" in str(ex)
+    assert len(seen) == 1
+    return seen[0]
+
+
+_T13x5 = [16, 16, 128, 1, 1, 13, 5, 2, 2]     # MT416x160
+_T5x13 = [16, 16, 128, 1, 1, 5, 13, 2, 2]     # MT160x416
+
+
+@pytest.mark.parametrize("mi,mode,over,partition,passedOver", [
+    # 13 tiles on two waves next to 5 (DepthU 256): the register budget decides between 8 + 5 and 6 + 7
+    (_T13x5, "modtile", _DU256, ([6, 7], 5), ["13 x 5: 324 vgprs, 229 available", "12 x 5: 295 vgprs, 229 available",
+                                              "10 x 5: 263 vgprs, 229 available", "8 x 5: 231 vgprs, 229 available"]),
+    (_T5x13, "modtile", _DU256, (5, [6, 7]), ["5 x 13: 324 vgprs, 229 available", "5 x 12: 295 vgprs, 229 available",
+                                              "5 x 10: 263 vgprs, 229 available", "5 x 8: 231 vgprs, 229 available"]),
+    # "perm" on one dimension, "modtile" on the other: 8 + 5 fits exactly
+    (_T13x5, "modtile,perm", _DU256, (8, 5), ["13 x 5: 324 vgprs, 231 available", "12 x 5: 295 vgprs, 231 available",
+                                              "10 x 5: 263 vgprs, 231 available"]),
+    (_T5x13, "modtile,perm", _DU256, (5, 8), ["5 x 13: 324 vgprs, 231 available", "5 x 12: 295 vgprs, 231 available",
+                                              "5 x 10: 263 vgprs, 231 available"]),
+    (_T13x5, "perm,modtile", _DU256, (8, 5), ["13 x 5: 324 vgprs, 231 available", "12 x 5: 295 vgprs, 231 available",
+                                              "10 x 5: 263 vgprs, 231 available"]),
+    (_T5x13, "perm,modtile", _DU256, (5, 8), ["5 x 13: 324 vgprs, 231 available", "5 x 12: 295 vgprs, 231 available",
+                                              "5 x 10: 263 vgprs, 231 available"]),
+    (_T13x5, "perm", _DU256, (8, 5), ["13 x 5: 324 vgprs, 233 available", "12 x 5: 295 vgprs, 233 available",
+                                      "10 x 5: 263 vgprs, 233 available"]),
+    # ordinary cases: per-tile reads, an even kernel, a dimension in one piece, the dual-period forced split
+    (_T13x5, None, _DU256, (7, 5), ["13 x 5: 324 vgprs, 231 available"]),
+    ([16, 16, 128, 1, 1, 8, 8, 2, 2], None, _DU256, (8, 4), ["8 x 8: 272 vgprs, 239 available"]),
+    (_ODD_M7_2W, "modtile", _DU256, (7, 4), ["7 x 8: 262 vgprs, 236 available"]),
+    (_ODD_M13, "modtile", _DU256, (8, 4), ["13 x 4: 302 vgprs, 237 available", "12 x 4: 273 vgprs, 237 available",
+                                           "10 x 4: 241 vgprs, 237 available"]),
+    (_ODD_M5_2W, "modtile", {}, (3, 2), []),
+    (_ODD_M9_2W, "modtile", {}, (5, 4), []),
+])
+def test_chosen_partition_is_recorded(_gp_gfx950, gfx950_iim, assembler, monkeypatch, mi, mode, over, partition, passedOver):
+    """The partition a kernel is scheduled with, and every candidate passed over on the way, are on the writer's state."""
+    chosen, skipped = _partition_of(monkeypatch, gfx950_iim, assembler, mi, mode, **over)
+    assert chosen == partition
+    assert list(skipped) == passedOver
+
+
+def test_a_candidate_that_does_not_converge_is_recorded(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    """A piece-list candidate whose register assignment does not repeat is skipped, and says so."""
+    import tensilelite.Components.Subtile.Kernel as SK
+    real = SK.LogicalScheduler.build
+    def build(self, *args, **kwargs):
+        if isinstance(self.config.partitionSizeM, list):
+            raise SK.ScheduleNotConverged("made not to converge")
+        return real(self, *args, **kwargs)
+    monkeypatch.setattr(SK.LogicalScheduler, "build", build)
+    with pytest.raises(SSE.OddScaleSchemeError, match=r"tried .*\[6, 7\] x 5: made not to converge"):
+        _partition_of(monkeypatch, gfx950_iim, assembler, _T13x5, "modtile", **_DU256)
+
+
+def test_unsupported_marks_of_an_abandoned_register_assignment_are_dropped():
+    """The free-list assignment is tried twice; a mark made by the abandoned first attempt does not survive it."""
+    import tensilelite.Components.Subtile.LogicalScheduler as LS
+    sched = LS.LogicalScheduler.__new__(LS.LogicalScheduler)
+    sched._partitions = []
+    sched.scalePermUnsupported = {"SB"}
+    calls = []
+    def attempt(pad_short_partitions):
+        calls.append(pad_short_partitions)
+        if not pad_short_partitions:
+            sched.scalePermUnsupported.add("SA")     # what the attempt that does not converge leaves behind
+            return False
+        return True
+    sched._assign_vgpr_tiles_free_list_pass = attempt
+    sched._assign_vgpr_tiles_free_list()
+    assert calls == [False, True]
+    assert sched.scalePermUnsupported == {"SB"}

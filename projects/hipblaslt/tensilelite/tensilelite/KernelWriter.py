@@ -554,6 +554,11 @@ class StateValues:
   # "modtile": {dim: [sgpr, placeholder module, emitted]} of the store arm being
   # emitted.
   modTileDist: dict                      = field(default_factory=dict)
+  # The partition of the per-wave MFMA tiles the subtile main loop was scheduled
+  # with: (size or piece list along M, along N), and the candidates tried before
+  # it with the reason each was passed over (Subtile/Kernel.py, mainLoop).
+  subtilePartition: Optional[tuple]      = None
+  subtilePartitionsPassedOver: tuple     = ()
   subtileFusedStoreNoActivation: bool    = False   # fused arm emits only the no-activation store body
   subtileM32ValidBlocksSgpr: Optional[int] = None  # SubtileMGuard SGPR
   subtileN16ValidBlocksSgpr: Optional[int] = None  # SubtileNGuard SGPR

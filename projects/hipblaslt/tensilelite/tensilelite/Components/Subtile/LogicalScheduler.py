@@ -1131,6 +1131,8 @@ class LogicalScheduler:
         # "perm" / "modtile" scale tensors this schedule cannot serve (see
         # _attach_scale_fix_ops); such a schedule is not used.
         self.scalePermUnsupported: set = set()
+        # the part of it that _attach_scale_fix_ops added (redone when the pass is)
+        self._scaleFixUnserved: set = set()
 
     # ── Place LRs ─────────────────────────────────────────
 
@@ -1627,8 +1629,11 @@ class LogicalScheduler:
                   {t: list(v) for t, v in slot.mfma.vgpr_tile_maps.items()} if slot.mfma else None,
                   [list(lr.vgpr_tile_map) for lr in slot.lrs])
                  for slots in self._partitions for slot in slots]
+        savedUnsupported = set(self.scalePermUnsupported)
         if self._assign_vgpr_tiles_free_list_pass(pad_short_partitions=False):
             return
+        # the abandoned attempt's marks go with its maps
+        self.scalePermUnsupported = savedUnsupported
         for slot, mfma_maps, lr_maps in saved:
             if slot.mfma:
                 slot.mfma.vgpr_tile_maps = mfma_maps
@@ -3865,8 +3870,20 @@ class LogicalScheduler:
                     slot.mfma.preOps = [op for op in slot.mfma.preOps
                                         if not isinstance(op, ScaleFixOp)]
         cfg.scalePermCutEnds = {}
+        # The marks of an earlier run of this pass go with its ops; those of the
+        # register assignment stay.
+        self.scalePermUnsupported -= self._scaleFixUnserved
+        self._scaleFixUnserved = set()
         if not cfg.scaleGroupReadTensors:
             return
+        marked = set(self.scalePermUnsupported)
+        try:
+            self._attach_scale_fix_ops_to_events()
+        finally:
+            self._scaleFixUnserved = self.scalePermUnsupported - marked
+
+    def _attach_scale_fix_ops_to_events(self):
+        cfg = self.config
         numTiles = {'SA': cfg.numMFMATilesM, 'SB': cfg.numMFMATilesN}
         if cfg.tailOwnTiles or cfg.spanNgllMerge:
             # The four-deep tail primes its registers from a separate read pass.
