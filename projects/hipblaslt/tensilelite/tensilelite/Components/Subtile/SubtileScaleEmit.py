@@ -67,9 +67,11 @@ from .SubtileGeometry import GRTag_TLU1
 # decided once per kernel before anything is emitted (KernelWriter._initKernel)
 # and kept in the writer's per-kernel state, states.oddScaleScheme.  What the
 # schemes do not serve is refused by Solution validation with the same
-# predicate (oddScaleSchemeRefusal); a kernel whose schedule or registers
-# cannot serve its scheme is an error (OddScaleSchemeError), never another
-# scheme.
+# predicate (oddScaleSchemeRefusal).  A kernel is never generated with another
+# scheme: one that runs out of registers for its scheme while it is emitted
+# is dropped like any other register overflow (OddScaleResourceError, error
+# code -2), and anything else the emission cannot serve is a hard error
+# (OddScaleSchemeError).
 # A scale group packs this many adjacent subtiles into each scale dword, so it
 # is also the byte distance between consecutive K-phases within that dword.
 SCALE_SUBTILES_PER_GROUP = 2
@@ -78,10 +80,23 @@ SCALE_PERM_SEL_DELTA = 0x03010301
 
 
 class OddScaleSchemeError(Exception):
-  """A kernel cannot be generated with the odd-tile scale scheme decided for it.
+  """A kernel cannot be generated with the odd-tile scale scheme decided for it, and that is a defect.
 
-  Deliberately not a RuntimeError: the kernel writer turns those into an error
-  code, and this is not a condition to continue from with another scheme.
+  Raised for what Solution validation should have refused and for broken
+  invariants of the writer.  Deliberately not a RuntimeError: the kernel
+  writer turns those into an error code, and a library build has to stop here.
+  """
+
+
+class OddScaleResourceError(RuntimeError):
+  """A kernel ran out of registers for the odd-tile scale scheme decided for it.
+
+  Only the emission knows these limits (sgprs left for a store arm's mod-tile
+  distance, a partition of the loop's tiles that fits the vgprs), so Solution
+  validation cannot refuse them.  A RuntimeError: the kernel writer reports it
+  as error code -2 with a warning (KernelWriterAssembly.getSourceFileString),
+  which drops the kernel the way every other register overflow does.  The
+  kernel is not generated with another scheme.
   """
 
 

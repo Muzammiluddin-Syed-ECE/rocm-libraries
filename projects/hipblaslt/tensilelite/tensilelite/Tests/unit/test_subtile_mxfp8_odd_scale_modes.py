@@ -25,8 +25,9 @@ These tests pin:
     read, the MFMA operand rule, the two parity sources (per-wave vgpr,
     workgroup sgpr), the placement at the first consumer, and the even cut of
     a partitioned odd dimension;
-  * the errors: a schedule, a register budget or a global-read path that
-    cannot serve the decided scheme.
+  * the errors: a schedule or a global-read path that cannot serve the decided
+    scheme (hard errors), and the register limits only the emission knows,
+    which drop the kernel with error code -2 like any register overflow.
 """
 
 import importlib.util
@@ -195,6 +196,13 @@ def _emit(gfx950_iim, assembler, mi, **over):
     _KERNELS.insert(0, (src, list(mi)))
     del _KERNELS[12:]
     return src
+
+
+def _dropped(gfx950_iim, assembler, mi, **over):
+    """(error code, source) of one kernel on a fresh writer, for kernels that are expected not to generate."""
+    import tensilelite.KernelWriterAssembly as KWA
+    from tensilelite.Common.Types import DebugConfig
+    return _generate_on(KWA.KernelWriterAssembly(assembler, DebugConfig()), gfx950_iim, assembler, mi, **over)
 
 
 class _Mfma:
@@ -1075,7 +1083,7 @@ def _only_piece_lists_fit(m):
     m.setattr(LS.LogicalScheduler, "getNumVgpr", need)
 
 
-def test_partition_candidate_that_does_not_converge(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+def test_partition_candidate_that_does_not_converge(_gp_gfx950, gfx950_iim, assembler, monkeypatch, capsys):
     """The scheduler says "no schedule for this candidate" with its own exception; only a piece list may be skipped for it."""
     import tensilelite.Components.Subtile.LogicalScheduler as LS
     assert not issubclass(LS.ScheduleNotConverged, AssertionError)
@@ -1089,9 +1097,9 @@ def test_partition_candidate_that_does_not_converge(_gp_gfx950, gfx950_iim, asse
     with monkeypatch.context() as m:
         _only_piece_lists_fit(m)
         m.setattr(LS.LogicalScheduler, "_assign_vgpr_tiles_free_list_pass", lists_fail)
-        with pytest.raises(SSE.OddScaleSchemeError) as err:
-            _emit(gfx950_iim, assembler, mi, **_DU256)
-    msg = str(err.value)
+        capsys.readouterr()
+        assert _dropped(gfx950_iim, assembler, mi, **_DU256) == (-2, "")
+    msg = capsys.readouterr().out
     assert "[6, 7] x 5: assign_vgpr_tiles did not converge" in msg and "13 x 5: " in msg and "vgprs" in msg
     # a size (not a piece list) that does not converge is not skipped
     with monkeypatch.context() as m:
@@ -1162,8 +1170,8 @@ def test_modtile_distance_is_computed_once_per_store_arm(_gp_gfx950, gfx950_iim,
     assert re.search(r"^s_mul_i32 s\d+, (?:%s), 4\b" % "|".join(sorted(held)), post, re.M)
 
 
-def test_modtile_distance_sgpr_over_budget_is_an_error(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
-    """The held distance is the only form: a store arm that cannot spare the sgpr fails the kernel."""
+def test_modtile_distance_sgpr_over_budget_drops_the_kernel(_gp_gfx950, gfx950_iim, assembler, monkeypatch, capsys):
+    """The held distance is the only form: a store arm that cannot spare the sgpr drops the kernel (error code -2)."""
     import tensilelite.KernelWriterAssembly as KWA
     hoisted = _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
     assert _dist_entries(hoisted, 2, 5)
@@ -1184,21 +1192,22 @@ def test_modtile_distance_sgpr_over_budget_is_an_error(_gp_gfx950, gfx950_iim, a
             for f in fill:
                 self.sgprPool.checkIn(f)
     monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistHold", tight)
-    with pytest.raises(SSE.OddScaleSchemeError) as err:
-        _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
+    capsys.readouterr()
+    assert _dropped(gfx950_iim, assembler, _BOTH_ODD_2W) == (-2, "")
     assert len(passes) == 1, "no second generation pass"
-    msg = str(err.value)
+    msg = capsys.readouterr().out
+    assert "Tensile::WARNING: Failed to generate assembly source code" in msg
     assert passes[0] in msg and '"modtile" on dimension 0' in msg and "holding the mod-tile distance for a store arm needs" in msg
     # and the same kernel is generated as before when the pool has room
     monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistHold", real)
     assert _emit(gfx950_iim, assembler, _BOTH_ODD_2W) == hoisted
 
 
-def test_modtile_distance_hold_is_taken_before_the_batches_are_sized(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+def test_modtile_distance_hold_is_taken_before_the_batches_are_sized(_gp_gfx950, gfx950_iim, assembler, monkeypatch, capsys):
     """The store sizes its batches from the sgprs left under the cap, so the hold is in the pool by then.
 
     With exactly as many sgprs left as the hold needs, the arm is generated (the batch is sized from what
-    remains); with one fewer the kernel fails with the scheme's error, not with a batch that overflows.
+    remains); with one fewer the kernel is dropped for the hold, by name, not for a batch that overflows.
     """
     import tensilelite.KernelWriterAssembly as KWA
     import tensilelite.AsmStoreState as ASS
@@ -1232,8 +1241,9 @@ def test_modtile_distance_hold_is_taken_before_the_batches_are_sized(_gp_gfx950,
         return tight
     monkeypatch.setattr(ASS.StoreState, "__init__", realInit)
     monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistHold", leave(1))
-    with pytest.raises(SSE.OddScaleSchemeError, match='"modtile" on dimension 1: holding the mod-tile distance for a store arm needs'):
-        _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
+    capsys.readouterr()
+    assert _dropped(gfx950_iim, assembler, _BOTH_ODD_2W) == (-2, "")
+    assert '"modtile" on dimension 1: holding the mod-tile distance for a store arm needs' in capsys.readouterr().out
     monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistHold", leave(2))
     assert _dist_entries(_emit(gfx950_iim, assembler, _BOTH_ODD_2W), 2, 5)
 
@@ -1509,7 +1519,7 @@ def test_partition_cut_is_pinned(_gp_gfx950, gfx950_iim, assembler, monkeypatch,
     assert passedOver, "a kernel scheduled in one piece does not belong in the table"
 
 
-def test_a_candidate_that_does_not_converge_is_recorded(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+def test_a_candidate_that_does_not_converge_is_recorded(_gp_gfx950, gfx950_iim, assembler, monkeypatch, capsys):
     """A piece-list candidate whose register assignment does not repeat is skipped, and says so."""
     import tensilelite.Components.Subtile.Kernel as SK
     real = SK.LogicalScheduler.build
@@ -1519,8 +1529,9 @@ def test_a_candidate_that_does_not_converge_is_recorded(_gp_gfx950, gfx950_iim, 
         return real(self, *args, **kwargs)
     monkeypatch.setattr(SK.LogicalScheduler, "build", build)
     _only_piece_lists_fit(monkeypatch)
-    with pytest.raises(SSE.OddScaleSchemeError, match=r"tried .*\[6, 7\] x 5: made not to converge"):
-        _partition_of(monkeypatch, gfx950_iim, assembler, _T13x5, **_DU256)
+    capsys.readouterr()
+    assert _dropped(gfx950_iim, assembler, _T13x5, **_DU256) == (-2, "")
+    assert re.search(r"tried .*\[6, 7\] x 5: made not to converge", capsys.readouterr().out)
 
 
 def test_unsupported_marks_of_an_abandoned_register_assignment_are_dropped():
@@ -1765,3 +1776,86 @@ def test_writer_is_reusable_after_a_failed_kernel(_gp_gfx950, gfx950_iim, assemb
     # the same writer afterwards: every kernel as from a fresh writer, the failed one included
     for (mi, over), ref in zip(kernels, fresh):
         assert _generate_on(writer, gfx950_iim, assembler, mi, **over) == (0, ref)
+
+
+# ---------------------------------------------------------------------------
+# Register limits only the emission knows: the kernel is dropped with error
+# code -2 and a warning, as develop drops a kernel that overflows its
+# registers, so that a tuning run or a library build continues.
+# ---------------------------------------------------------------------------
+# a Stream-K kernel (as the shipped DepthU 256 solutions are) without a prefetched global read
+_PGR0_DU256 = dict(depth_u=256, PrefetchGlobalRead=0, PrefetchLocalRead=1, StreamK=3, GlobalSplitU=0)
+_M15_N7_2W = [16, 16, 128, 1, 1, 15, 7, 2, 2]    # MT480x224: 15 + 7 global-read strips
+_M15_N7_1W = [16, 16, 128, 1, 1, 15, 7, 1, 2]    # MT240x224
+
+
+def _no_partition_fits(m):
+    """Every partition of the loop's tiles exceeds the register budget."""
+    import tensilelite.Components.Subtile.LogicalScheduler as LS
+    m.setattr(LS.LogicalScheduler, "getNumVgpr", lambda self, *args, **kwargs: 10 ** 6)
+
+
+def _no_sgpr_for_the_distance(m):
+    """Every sgpr up to the cap is in use when a store arm takes the mod tile's distance."""
+    import tensilelite.KernelWriterAssembly as KWA
+    real = KWA.KernelWriterAssembly.modTileDistHold
+    def tight(self):
+        cap = self.states.regCaps["MaxSgpr"]
+        fill = []
+        while self.sgprPool.size() < cap or self.sgprPool.available() > 0:
+            fill.append(self.sgprPool.checkOut(1, "fill", preventOverflow=False))
+        try:
+            real(self)
+        finally:
+            for f in fill:
+                self.sgprPool.checkIn(f)
+    m.setattr(KWA.KernelWriterAssembly, "modTileDistHold", tight)
+
+
+_DROPS = {
+    # a validator-accepted solution that needs more sgprs than there are: no simulation
+    "strip offsets": (None, _M15_N7_2W, _PGR0_DU256, "no sgpr left for the global read's strip offset of B's mod tile"),
+    "partition": (_no_partition_fits, _ODD_M13, _DU256, "no partition of the 13x4 MFMA tiles per wave serves the odd-tile scale scheme"),
+    "distance": (_no_sgpr_for_the_distance, _BOTH_ODD_2W, {}, "holding the mod-tile distance for a store arm needs"),
+}
+
+
+@pytest.mark.parametrize("mi", [_M15_N7_2W, _M15_N7_1W])
+def test_strip_offsets_without_an_sgpr_drop_a_valid_solution(_gp_gfx950, gfx950_iim, assembler, capsys, mi):
+    """MIWaveTile 15x7, DepthU 256, PrefetchGlobalRead 0 passes validation; its 22 strips leave no sgpr for the mod tile's."""
+    assert _solve(gfx950_iim, assembler, mi, **_PGR0_DU256)["Valid"]
+    capsys.readouterr()
+    assert _dropped(gfx950_iim, assembler, mi, **_PGR0_DU256) == (-2, "")
+    out = capsys.readouterr().out
+    assert "Tensile::WARNING: Failed to generate assembly source code" in out
+    assert '"modtile": no sgpr left for the global read\'s strip offset of B\'s mod tile (strip 6 of 7' in out
+
+
+@pytest.mark.parametrize("drop", sorted(_DROPS))
+def test_register_limit_of_a_scheme_drops_the_kernel_and_the_writer_goes_on(_gp_gfx950, gfx950_iim, assembler, monkeypatch, capsys, drop):
+    """Each emission-only register limit: error code -2 with a warning naming it, and the same writer then generates as a fresh one."""
+    import tensilelite.KernelWriterAssembly as KWA
+    from tensilelite.Common.Types import DebugConfig
+    simulate, mi, over, reason = _DROPS[drop]
+    following = [(_BOTH_ODD_2W, {}), (_ODD_M7_2W, _DU256), ([16, 16, 128, 1, 1, 4, 4, 2, 2], {}), (mi, over)]
+    fresh = [_generate_on(KWA.KernelWriterAssembly(assembler, DebugConfig()), gfx950_iim, assembler, m_, **o_)
+             for m_, o_ in (following if simulate else following[:-1])]
+    assert all(err == 0 and src for err, src in fresh)
+
+    writer = KWA.KernelWriterAssembly(assembler, DebugConfig())
+    with monkeypatch.context() as m:
+        if simulate:
+            simulate(m)
+        capsys.readouterr()
+        assert _generate_on(writer, gfx950_iim, assembler, mi, **over) == (-2, "")
+    out = capsys.readouterr().out
+    assert "Tensile::WARNING: Failed to generate assembly source code" in out and reason in out
+    for (m_, o_), ref in zip(following, fresh):
+        assert _generate_on(writer, gfx950_iim, assembler, m_, **o_) == ref
+
+
+def test_a_schedule_that_cannot_serve_the_scheme_is_not_a_register_limit():
+    """The two error types: only the register limits are RuntimeErrors (which the kernel writer turns into an error code)."""
+    assert issubclass(SSE.OddScaleResourceError, RuntimeError)
+    assert not issubclass(SSE.OddScaleSchemeError, RuntimeError)
+    assert not issubclass(SSE.OddScaleResourceError, SSE.OddScaleSchemeError)

@@ -689,14 +689,21 @@ def _grComputeSubtileOffsets_legacy(writer, module, tileInfo):
       # tile W*(n-1)+p of the macrotile.  The per-lane offset already holds the
       # partition's first row (n-1)*p tiles (see _grComputeRowPartition_legacy),
       # so the strip offset is W*(n-1) - p*(n-2) tiles: a per-wave value in the
-      # same register.
+      # same register.  Only the sgpr form of the strip offset is remapped.
+      # The strips fall back to vgprs when the sgpr pool is within three of
+      # its limit (_allocGROffsetRegs_TLU0); a kernel in that state is dropped
+      # here as a register overflow (it overflows the sgprs later anyway).
       numWaves, waveTiles = modTile
       mmaRows = int(tileInfo.mmaTileShape[0])
-      from .SubtileScaleEmit import modTileDistance, modTileRequire
+      from .SubtileScaleEmit import modTileDistance, modTileRequire, OddScaleResourceError
+      if not rl.is_sgpr:
+        raise OddScaleResourceError(
+            "%s: \"modtile\": no sgpr left for the global read's strip offset of %s's mod tile (strip %u of %u; %u sgprs, limit %u)"
+            % (writer.states.kernelName, tc, regId, waveTiles, writer.sgprPool.size(), writer.states.regCaps["MaxSgpr"]))
       distBase, distPerWave = modTileDistance(numWaves, waveTiles)
-      modTileRequire(writer, rl.is_sgpr and rowOffset == mmaRows and regId == waveTiles - 1 and tileInfo.loadRatioGR <= 1.0,
-                     "the global read of %s needs one strip offset per tile, in an sgpr (strip %u of %u, %u rows, load ratio %s, %s)"
-                     % (tc, regId, waveTiles, rowOffset, tileInfo.loadRatioGR, "sgpr" if rl.is_sgpr else "vgpr"))
+      modTileRequire(writer, rowOffset == mmaRows and regId == waveTiles - 1 and tileInfo.loadRatioGR <= 1.0,
+                     "the global read of %s needs one strip offset per tile (strip %u of %u, %u rows, load ratio %s)"
+                     % (tc, regId, waveTiles, rowOffset, tileInfo.loadRatioGR))
       wavesPerPartition = int(2 * tileInfo.loadRatioGR)
       stmp = writer.sgprPool.checkOut(1, tag="_grComputeSubtileOffsets_legacy_modTile")
       writer.emitWaveIndex(writer.states.kernel, module, stmp, divide=wavesPerPartition,

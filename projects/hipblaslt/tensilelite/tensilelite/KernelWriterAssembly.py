@@ -81,7 +81,7 @@ from .Components.LraTileAssignment import mx2dFreeOffset
 from .Components.GL2Prefetch import GL2PrefetchLoad
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.GlobalWriteBatch import GlobalWriteBatchWriter, emitFusedA2AGate
-from .Components.Subtile.SubtileScaleEmit import isModSlot, modTileDim, modTileDistance, OddScaleSchemeError
+from .Components.Subtile.SubtileScaleEmit import isModSlot, modTileDim, modTileDistance, OddScaleResourceError
 from .Components.Signature import FUSED_A2A_A2AGEMM_DONE_OFFSET, FUSED_A2A_A2AGEMM_FLAG_OFFSET, \
     FUSED_A2A_CURSOR_BYTES, FUSED_A2A_DRAIN_SEND, FUSED_A2A_LINE_BYTES, FUSED_A2A_MAX_RANKS, \
     PEER_GROUP_BYTES, fusedA2AKernArgLayout
@@ -22806,14 +22806,15 @@ class KernelWriterAssembly(KernelWriter):
   # (modTileDistHold / modTileDistBegin / modTileDistEnd); the uses scale it (bytes per row,
   # strides) into their own scratch.  The entry code is only emitted for an arm
   # that uses the distance.  This is the only form: a store arm that cannot
-  # hold the sgpr within the budget is an error (OddScaleSchemeError).
+  # hold the sgpr within the budget drops the kernel as a register overflow
+  # does (OddScaleResourceError, error code -2).
   ##############################################################################
   def modTileDistHold(self):
     """Store-arm entry, before the batches are sized: take the distance sgprs.
 
     The store sizes its batches from the sgprs left under the cap
     (StoreState), so the hold has to be in the pool by then: an arm that
-    cannot spare it is this error, not a batch that overflows later.
+    cannot spare it fails here, by name, not as a batch that overflows later.
     """
     assert not self.states.modTileDist, "store arms do not nest"
     for dim in (0, 1):
@@ -22825,10 +22826,10 @@ class KernelWriterAssembly(KernelWriter):
         sDist = self.sgprPool.checkOut(1, "modTileDist%u" % dim, preventOverflow=False)
       except RuntimeError as ex:
         # the pool refusing to grow (occupancy limit)
-        raise OddScaleSchemeError("%s: \"modtile\" on dimension %u: no sgpr for the mod-tile distance of a store arm (%s)"
+        raise OddScaleResourceError("%s: \"modtile\" on dimension %u: no sgpr for the mod-tile distance of a store arm (%s)"
                                   % (self.states.kernelName, dim, ex)) from ex
       if self.sgprPool.size() > max(before, self.states.regCaps["MaxSgpr"]):
-        raise OddScaleSchemeError(
+        raise OddScaleResourceError(
             "%s: \"modtile\" on dimension %u: holding the mod-tile distance for a store arm needs %u sgprs, the limit is %u"
             % (self.states.kernelName, dim, self.sgprPool.size(), self.states.regCaps["MaxSgpr"]))
       self.states.modTileDist[dim] = [sDist, entry, False]

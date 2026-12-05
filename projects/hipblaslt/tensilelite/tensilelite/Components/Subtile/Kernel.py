@@ -123,7 +123,7 @@ from .SubtileLREmit import (
     emitSingleDsRead, emitSubtileDsRead, setExecMask,
 )
 from .SubtileScaleEmit import (
-    emitScaleGRLoad, emitScaleLRLoad, OddScaleSchemeError,
+    emitScaleGRLoad, emitScaleLRLoad, OddScaleResourceError, OddScaleSchemeError,
     emitScaleGRPtrUpdate, emitScaleGRLDSSwap, emitScaleLRLDSSwap,
     graTileAssignmentScaleSwizzled, lraTileAssignmentScaleSwizzled,
     globalReadDoScaleSubtile, localReadDoScaleSubtile,
@@ -1683,9 +1683,14 @@ def mainLoop(writer, kernel):
         partSizeM, partSizeN, scheduler.getNumVgpr(tiA, tiB, scaleTiA, scaleTiB),
         " + %d for the tail's iteration count" % tailScratch if tailScratch else "", vgprBudget - vgprUsed))
   if scheduler is None or (cutDim is not None and not fits):
-    # No schedule for the scale scheme decided for this kernel: an error, the
-    # kernel is not generated with another scheme.
-    raise OddScaleSchemeError(
+    # No partition for the scale scheme decided for this kernel; the kernel is
+    # not generated with another scheme.  When a schedule serves the scheme
+    # and only the registers do not suffice, the kernel is dropped as any
+    # kernel that overflows its registers is (error code -2).  When no
+    # schedule serves the scheme at all, registers are not the reason: a hard
+    # error.
+    error = OddScaleSchemeError if scheduler is None else OddScaleResourceError
+    raise error(
         "%s: no partition of the %ux%u MFMA tiles per wave serves the odd-tile scale scheme (%s); tried %s"
         % (writer.states.kernelName, M, N,
            ", ".join("\"%s\" on %s" % (scaleModeOf[t], t) for t in groupReadTensors) or "none",
