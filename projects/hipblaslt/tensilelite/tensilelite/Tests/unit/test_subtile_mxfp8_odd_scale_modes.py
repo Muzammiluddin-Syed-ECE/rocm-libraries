@@ -877,6 +877,106 @@ def test_modtile_other_destinations(_gp_gfx950, gfx950_iim, assembler, monkeypat
     assert fix(e(_BOTH_ODD_2W, "modtile", ProblemType=pt)) == fix(e(_BOTH_ODD_2W, "modtile"))
 
 
+# ---------------------------------------------------------------------------
+# "modtile" and epilogue vectors (bias, ScaleAlphaVec) along M, N or both
+_ODD_N5_2W = [16, 16, 128, 1, 1, 4, 5, 2, 2]    # MT128x160: 5 B tiles per wave, two waves in N
+_VECTORS_M = {"UseBias": 1, "UseScaleAlphaVec": 1}
+_VECTORS_N = {"UseBias": 2, "UseScaleAlphaVec": 2}
+_VECTORS_MN = {"UseBias": 3, "UseScaleAlphaVec": 3}
+
+
+def _vector_kernel(waveTile, waveGroup, **pt):
+    from tensilelite.Common.DataType import DataType
+    k = _kernel(waveTile, dict({"TransposeA": True, "TransposeB": False, "DestDataType": DataType("s"),
+                                "MXBlockA": 32, "MXBlockB": 32}, **pt))
+    k["MIWaveGroup"] = list(waveGroup)
+    return k
+
+
+@pytest.mark.parametrize("vectors", [_VECTORS_N, _VECTORS_MN, {"UseScaleAlphaVec": 2}, {"UseBias": 2},
+                                     {"UseScaleAlphaVec": 6}, {"UseScaleAlphaVec": 7}])
+def test_modtile_rule_with_a_vector_along_n(monkeypatch, vectors):
+    """The ownership of M does not enter a vector indexed along N; "modtile" on N with such a vector is an error."""
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    # "modtile" on M only: the scheme stands
+    assert SSE.oddScaleSchemes(_vector_kernel((5, 4), (2, 2), **vectors)) == ("modtile", None)
+    assert SSE.oddScaleSchemes(_vector_kernel((5, 5), (2, 1), **vectors)) == ("modtile", "perm")
+    # "modtile" on N: refused, naming the dimension and the reason, for N alone and for both dimensions
+    for waveTile in ((4, 5), (5, 5), (3, 15)):
+        with pytest.raises(SSE.OddScaleSchemeError, match="dimension 1 has %d tiles on 2 waves, but the problem type reads "
+                                                          "an epilogue vector along N" % waveTile[1]):
+            SSE.oddScaleSchemes(_vector_kernel(waveTile, (2, 2), **vectors))
+    with pytest.raises(SSE.OddScaleSchemeError, match="^some_kernel: TENSILE_ODD_SCALE_MODE=modtile: dimension 1 "):
+        SSE.oddScaleSchemes(_vector_kernel((4, 5), (2, 2), **vectors), "some_kernel")
+    # where the rule does not give "modtile" on N there is nothing to refuse
+    assert SSE.oddScaleSchemes(_vector_kernel((4, 5), (2, 1), **vectors)) == (None, "perm")
+    assert SSE.oddScaleSchemes(_vector_kernel((4, 1), (2, 2), **vectors)) == (None, "perm")
+    assert SSE.oddScaleSchemes(_vector_kernel((4, 4), (2, 2), **vectors)) == (None, None)
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile,perm")
+    assert SSE.oddScaleSchemes(_vector_kernel((5, 5), (2, 2), **vectors)) == ("modtile", "perm")
+    for mode in ("perm", "pertile", None):
+        if mode is None:
+            monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV)
+        else:
+            monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, mode)
+        assert SSE.oddScaleSchemes(_vector_kernel((5, 5), (2, 2), **vectors)) == ((mode or "pertile"),) * 2
+
+
+@pytest.mark.parametrize("vectors", [{}, _VECTORS_M, {"UseBias": 1}, {"UseScaleAlphaVec": 1}, {"UseScaleAlphaVec": 4},
+                                     {"UseScaleAlphaVec": 5}, {"UseScaleAB": "Scalar"}])
+def test_modtile_rule_without_a_vector_along_n(monkeypatch, vectors):
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    assert SSE.oddScaleSchemes(_vector_kernel((4, 5), (2, 2), **vectors)) == (None, "modtile")
+    assert SSE.oddScaleSchemes(_vector_kernel((5, 5), (2, 2), **vectors)) == ("modtile", "modtile")
+
+
+def test_modtile_rule_refuses_scale_ab_vectors(monkeypatch):
+    """ScaleAVec runs along M and ScaleBVec along N; neither has been run with a mod tile."""
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    with pytest.raises(SSE.OddScaleSchemeError, match="dimension 0 .*UseScaleAB=Vector"):
+        SSE.oddScaleSchemes(_vector_kernel((5, 4), (2, 2), UseScaleAB="Vector"))
+    with pytest.raises(SSE.OddScaleSchemeError, match="dimension 1 .*an epilogue vector along N"):
+        SSE.oddScaleSchemes(_vector_kernel((4, 5), (2, 2), UseScaleAB="Vector"))
+    assert SSE.oddScaleSchemes(_vector_kernel((5, 4), (1, 2), UseScaleAB="Vector")) == ("perm", None)
+
+
+def _vector_problem_type(vectors):
+    return dict(_problem_type("s"), BiasDataTypeList=["s"], **vectors)
+
+
+@pytest.mark.parametrize("vectors", [_VECTORS_M, _VECTORS_N, _VECTORS_MN, {"UseScaleAlphaVec": 2}])
+def test_modtile_on_m_generates_with_epilogue_vectors(_gp_gfx950, gfx950_iim, assembler, monkeypatch, vectors):
+    """A kernel with "modtile" on M is generated whatever the direction of its epilogue vectors."""
+    e = lambda mi, mode=None, **over: _emit_with(monkeypatch, gfx950_iim, assembler, mi, mode, None, **over)
+    pt = _vector_problem_type(vectors)
+    src = e(_ODD_M5_2W, "modtile", ProblemType=pt)
+    # ... and is not the kernel of another scheme
+    assert src != e(_ODD_M5_2W, None, ProblemType=pt) and src != e(_ODD_M5_2W, "perm", ProblemType=pt)
+
+
+@pytest.mark.parametrize("mi", [_ODD_N5_2W, _BOTH_ODD_2W])
+@pytest.mark.parametrize("vectors", [_VECTORS_N, _VECTORS_MN, {"UseScaleAlphaVec": 2}])
+def test_modtile_on_n_with_a_vector_along_n_is_an_error(_gp_gfx950, gfx950_iim, assembler, monkeypatch, mi, vectors):
+    e = lambda mode=None, **over: _emit_with(monkeypatch, gfx950_iim, assembler, mi, mode, None, **over)
+    pt = _vector_problem_type(vectors)
+    with pytest.raises(SSE.OddScaleSchemeError) as err:
+        e("modtile", ProblemType=pt)
+    msg = str(err.value)
+    assert "Cijk_" in msg and "dimension 1 has 5 tiles on 2 waves" in msg and "an epilogue vector along N" in msg
+    # nothing of the kind without the switch, with "perm", or with "modtile" kept off N
+    assert e(None, ProblemType=pt) != e("perm", ProblemType=pt)
+    if mi is _BOTH_ODD_2W:
+        assert e("modtile,perm", ProblemType=pt) != e("perm", ProblemType=pt)
+
+
+def test_modtile_on_n_generates_with_vectors_along_m(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    e = lambda mi, mode=None, **over: _emit_with(monkeypatch, gfx950_iim, assembler, mi, mode, None, **over)
+    pt = _vector_problem_type(_VECTORS_M)
+    for mi in (_ODD_N5_2W, _BOTH_ODD_2W):
+        src = e(mi, "modtile", ProblemType=pt)
+        assert src != e(mi, None, ProblemType=pt) and src != e(mi, "perm", ProblemType=pt)
+
+
 def test_modtile_single_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
     src = _emit(gfx950_iim, assembler, _ODD_M7_2W, **_DU256)

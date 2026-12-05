@@ -28,6 +28,7 @@ from rocisa.instruction import (
     VLShiftLeftB32, VLShiftRightB32,
 )
 from ...Common import isMxf4SubtilePath
+from ...Common.ScaleAlphaVec import scaleAlphaVectorMode
 
 
 # ---------------------------------------------------------------------------
@@ -58,7 +59,9 @@ from ...Common import isMxf4SubtilePath
 #            realised in the global read (which rows a strip fetches), in the
 #            store addresses and in the edge guards; the LDS layout, the data
 #            local reads and the schedule are unchanged.  Destinations
-#            bf16, half and float32 (the stores verified with it).
+#            bf16, half and float32 (the stores verified with it); not on N
+#            for a problem type with an epilogue vector along N
+#            (_modTileRefusal).
 #
 # The scheme of a dimension is a fixed function of the kernel and of two
 # generator-internal switches (oddScaleScheme below).  It is decided once per
@@ -124,6 +127,44 @@ def _modTileDestination(destDataType) -> bool:
   return destDataType.isBFloat16() or destDataType.isHalf() or destDataType.isSingle()
 
 
+def _epilogueVectorDims(problemType) -> set:
+  """Dimensions (0 = M, 1 = N) along which the problem type's kernels read an epilogue vector (bias, ScaleAlphaVec, ScaleA/BVec)."""
+  dims = set()
+  for directions in (int(problemType.get("UseBias", 0)), scaleAlphaVectorMode(int(problemType.get("UseScaleAlphaVec", 0)))):
+    dims.update(d for d in (0, 1) if directions & (1 << d))
+  if problemType.get("UseScaleAB") == "Vector":
+    dims.update((0, 1))
+  return dims
+
+
+def _modTileRefusal(kernel, dim: int):
+  """Why dimension dim of this kernel cannot take the "modtile" ownership (a clause for the error), or None."""
+  pt = kernel["ProblemType"]
+  # The store has to address the mod tile: the 16-bit destinations (bf16,
+  # half) store the last odd tile through the single-tile path, which builds
+  # the mod tile's address itself; the element stores of the float32
+  # destination, and every load of C, bias and ScaleAlphaVec, go through
+  # KernelWriterAssembly.addStore / readInput, which move the address onto
+  # the mod tile.  The 8-bit float destinations the problem types also allow
+  # have not been run with it.
+  dest = pt["DestDataType"]
+  if not _modTileDestination(dest):
+    return "the \"modtile\" stores are only verified for the bf16, half and float32 destinations, not %s" % dest
+  # An epilogue vector indexed along a "modtile" dimension has to be read at
+  # the mod tile's rows / columns.  Along M that is the address shift of
+  # GlobalWriteBatch._modTileVectorDelta; along N there is no such shift (the
+  # non-edge store reads the vector at "pair part + column offset", which is
+  # another wave's columns: wrong results on the GPU).
+  vectorDims = _epilogueVectorDims(pt)
+  if dim == 1 and 1 in vectorDims:
+    return ("the problem type reads an epilogue vector along N (UseBias=%s, UseScaleAlphaVec=%s, UseScaleAB=%s) and "
+            "the read of a mod tile's columns is not implemented"
+            % (pt.get("UseBias", 0), pt.get("UseScaleAlphaVec", 0), pt.get("UseScaleAB", 0)))
+  if pt.get("UseScaleAB") == "Vector":
+    return "the ScaleAVec read of a mod tile (UseScaleAB=Vector) has not been run"
+  return None
+
+
 def oddScaleScheme(kernel, dim: int) -> str:
   """Scale scheme of an odd MIWaveTile dimension (0 = M/A, 1 = N/B): a fixed function of the kernel and the switches.
 
@@ -152,19 +193,10 @@ def oddScaleScheme(kernel, dim: int) -> str:
   if mode == "modtile":
     if int(kernel["MIWaveGroup"][dim]) < 2:
       return "perm"       # the mod tiles are what several waves share
-    # The store has to address the mod tile: the 16-bit destinations (bf16,
-    # half) store the last odd tile through the single-tile path, which builds
-    # the mod tile's address itself; the element stores of the float32
-    # destination, and every load of C, bias and ScaleAlphaVec, go through
-    # KernelWriterAssembly.addStore / readInput, which move the address onto
-    # the mod tile.  The 8-bit float destinations the problem types also allow
-    # have not been run with it.
-    dest = kernel["ProblemType"]["DestDataType"]
-    if not _modTileDestination(dest):
-      raise OddScaleSchemeError(
-          "%s=modtile: dimension %d has %d tiles on %d waves, but the \"modtile\" stores are only verified "
-          "for the bf16, half and float32 destinations, not %s"
-          % (ODD_SCALE_MODE_ENV, dim, waveTiles, int(kernel["MIWaveGroup"][dim]), dest))
+    refusal = _modTileRefusal(kernel, dim)
+    if refusal:
+      raise OddScaleSchemeError("%s=modtile: dimension %d has %d tiles on %d waves, but %s"
+                                % (ODD_SCALE_MODE_ENV, dim, waveTiles, int(kernel["MIWaveGroup"][dim]), refusal))
   return mode
 
 

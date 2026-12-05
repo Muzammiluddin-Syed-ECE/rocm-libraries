@@ -5172,11 +5172,17 @@ class GlobalWriteBatchWriter:
     to free (the distance itself may sit in the sgpr the store arm holds, see
     KernelWriterAssembly.modTileDistBegin); None when the element is not a mod
     tile.
+
+    Only a vector indexed along M (dim 0) moves with the ownership of M: one
+    indexed along N is addressed from coord1 and the column offset, which the
+    tiles a wave owns along M do not enter.  ("modtile" on N with a vector
+    along N is refused per kernel, SubtileScaleEmit.oddScaleScheme.)
     """
+    if dim != 0:
+      return None
     modM = modTileDim(self.parentWriter, 0)
     if modM is None or not self.kernel.get("UseSubtileImpl") or not self.ss.optSingleColVgpr:
       return None    # the per-element (edge) form reads through the element's own coord0
-    assert dim == 0, "modtile: vector reads along the N dimension are not supported"
     _, waveTiles = modM
     if addrCalc.coordOffset0 // self.kernel["MatrixInstM"] != waveTiles - 1:
       return None
