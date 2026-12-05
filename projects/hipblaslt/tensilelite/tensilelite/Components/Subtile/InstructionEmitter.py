@@ -344,12 +344,12 @@ class InstructionEmitter:
         return list(module.flatitems())
 
     def emit_scale_fix(self, source, unroll_iter=0):
-        """Emit the "perm" byte fix-up for freshly read scale dwords.
+        """Emit the "perm" byte fix-ups of a ScaleFixOp.
 
-        Per pair register, in tile order: R[i] = perm(src0=R[i+1], src1=R[i],
-        sel).  R[i+1] is still as read when R[i] takes its first tile from it,
-        so the order is ascending.  The selector is the identity for a wave
-        that starts on a group boundary.
+        Per pair register: R = perm(src0=S, src1=R, sel), with S the register
+        its upper tile's bytes come from, still as read (ScaleFixOp.fixes).
+        The selector is the identity for a wave that starts on a group
+        boundary.
         """
         # Dual-period: the reads this op follows are issued at unroll_iter 0
         # only (see emit_lr); the other bodies reuse the fixed dwords.
@@ -357,17 +357,13 @@ class InstructionEmitter:
             return []
         module = Module()
         for tensor in ('SA', 'SB'):
-            perUnroll = source.regIds.get(tensor)
+            perUnroll = source.fixes.get(tensor)
             if not perUnroll:
                 continue
             ti = self.tileInfoMap[tensor]
             tiles = self.vgprTilesSA if tensor == 'SA' else self.vgprTilesSB
-            regs = [next(iter(tiles[i])) for i in perUnroll[unroll_iter % len(perUnroll)]]
-            # srcOnly: the last register holds the dword of the group behind a
-            # partition piece; it feeds the piece's last pair and is not fixed.
-            numFix = len(regs) - 1 if getattr(source, 'srcOnly', {}).get(tensor) else len(regs)
-            for i, r in enumerate(regs[:numFix]):
-                nxt = regs[i + 1] if i + 1 < len(regs) else r
+            for i, dstId, srcId in perUnroll[unroll_iter % len(perUnroll)]:
+                r, nxt = next(iter(tiles[dstId])), next(iter(tiles[srcId]))
                 module.add(VPermB32(
                     dst=vgpr(r), src0=vgpr(nxt), src1=vgpr(r), src2=vgpr(ti._scalePermSelVgpr),
                     comment=(f"scale{ti.tc}[modtile]: byte fix-up for the 2nd half of the shared group"

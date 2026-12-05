@@ -850,24 +850,25 @@ class WaitLROp(BaseOp):
 class ScaleFixOp(BaseOp):
     """Byte fix-up of freshly read "perm" scale dwords (odd per-wave tile count).
 
-    Runs once after the reads it belongs to have returned (it follows a
-    WaitLROp) and before the first MFMA that consumes them; a second run on the
-    same data would rotate a mid-group wave's bytes twice.
+    A register is fixed once after the reads of its event have returned and
+    before the first MFMA that consumes it; a second run on the same data would
+    rotate a mid-group wave's bytes twice.
 
-    regIds[tensor][unroll_iter] lists the vgprTileIds of the pair registers in
-    tile order (tiles 0, 2, 4, ...), for the unroll iteration of the consumer.
+    fixes[tensor][unroll_iter] lists the fix-ups of this op in the order they
+    are emitted: (index of the pair register within its read event, vgprTileId
+    of the register, vgprTileId of the register its upper byte pair comes
+    from).  The source is the next pair register of the event as read (not yet
+    fixed), the register itself for the last pair of a dimension, or, for the
+    last pair of a partition piece, the register holding the dword of the
+    group behind the piece.
     """
-    regIds: Dict[str, List[List[int]]] = field(default_factory=dict)
-    # Tensors whose last listed register is only read: it holds the dword of
-    # the group behind a partition piece (see _attach_scale_fix_ops) and feeds
-    # the fix-up of the piece's last pair register.
-    srcOnly: Dict[str, bool] = field(default_factory=dict)
+    fixes: Dict[str, List[List[Tuple[int, int, int]]]] = field(default_factory=dict)
 
     def __post_init__(self):
         self.kind = 'scale_fix'
 
     def __str__(self):
-        return f"scale_fix({','.join(sorted(self.regIds))})"
+        return f"scale_fix({','.join(sorted(self.fixes))})"
 
 
 @dataclass
@@ -3847,21 +3848,21 @@ class LogicalScheduler:
         return all_partitions
 
     def _attach_scale_fix_ops(self):
-        """Put a ScaleFixOp in front of the first MFMA after each "perm" scale read.
+        """Put the fix-up of every group-read scale register in front of the first MFMA that uses it.
 
         A read event is every local read of one scale tensor issued in one slot
-        for one macro-tile iteration.  The fix-up combines neighbouring pair
-        registers, so an event has to cover the whole dimension; a schedule
-        that reads the dimension in pieces (the tensor follows data partitions)
-        is recorded in scalePermUnsupported and gets no op.
+        for one macro-tile iteration.  It covers the whole dimension or, for
+        "perm" on a dimension the schedule reads in pieces, one piece that
+        starts at an even tile.  A schedule whose events are anything else is
+        recorded in scalePermUnsupported and gets no op.
 
-        The first consumer is found from the placements rather than from the
-        MFMA deps, which keep one producer per tensor only.  An event for the
+        The consumers are found from the placements rather than from the MFMA
+        deps, which keep one producer per tensor only.  An event for the
         current iteration (mtIteration 0) is consumed from its own slot on
         (plr=0: a read sits in its consumer's slot) or from the next slot on
         (plr=1: slot order is MFMA, LR); an event for the next iteration is
-        consumed from the top of the next body, so the op lands on that body's
-        first MFMA and the copies derived from it (NGLL, NLL) keep it.
+        consumed from the top of the next body, so its ops land in that body
+        and the copies derived from it (NGLL, NLL) keep them.
         """
         cfg = self.config
         for slots in self._partitions:
@@ -3899,8 +3900,8 @@ class LogicalScheduler:
                                lr.tiles.subIterK_start, lr.tiles.subIterK_end)
                         events.setdefault(key, []).append(lr)
 
-        fixes = {}   # (pi, slot index) -> {tensor: [ids per unroll]}
-        fixSrcOnly = {}   # (pi, slot index) -> {tensor: True} (see ScaleFixOp.srcOnly)
+        fixes = {}   # (pi, slot index) -> {tensor: [fix-ups per unroll]} (see ScaleFixOp.fixes)
+        waitAt = set()   # first consumer of each event with a fix-up
         cutEnds = {}
         seenTensors = set()
         for (tensor, epi, eslot, mt, k0, k1), lrs in events.items():
@@ -3956,38 +3957,70 @@ class LogicalScheduler:
             if not consumers:
                 self.scalePermUnsupported.add(tensor)
                 continue
-            first = min(consumers)
+            consumers.sort()
+            first = consumers[0]
+
+            def tilesOf(pos):
+                mfma = self._partitions[pos[0]][pos[1]].mfma
+                return set((mfma.tileA if tensor == 'SA' else mfma.tileB).tileId_list)
+
             numUnroll = len(lrs[0].vgpr_tile_map)
-            idsPerUnroll = []
+            regsPerUnroll = []
             for ui in range(numUnroll):
                 regs = {}
                 for lr in lrs:
                     regs.update(lr.vgpr_tile_map[(ui - mt) % numUnroll])
-                ids = [regs[t] for t in range(0, numTiles[tensor], 2) if t in regs]
-                if srcOnly:
-                    if pieceEnd - 1 not in regs:
-                        self.scalePermUnsupported.add(tensor)
-                    else:
-                        ids = ids + [regs[pieceEnd - 1]]
-                # The consumer must read the registers the event wrote.
-                consumerMap = self._partitions[first[0]][first[1]].mfma.vgpr_tile_maps[tensor][ui]
-                if any(consumerMap.get(t, regs[t]) != regs[t] for t in range(0, numTiles[tensor], 2) if t in regs):
-                    self.scalePermUnsupported.add(tensor)
-                idsPerUnroll.append(ids)
-            if tensor in cfg.scaleModTensors:
+                regsPerUnroll.append(regs)
+            # The pair registers of the event, by their even tile, in tile order.
+            evens = [t for t in range(0, numTiles[tensor], 2) if t in regsPerUnroll[0]]
+            if any([t for t in range(0, numTiles[tensor], 2) if t in regs] != evens for regs in regsPerUnroll) \
+                    or (srcOnly and any(pieceEnd - 1 not in regs for regs in regsPerUnroll)):
+                self.scalePermUnsupported.add(tensor)
+                continue
+            if isMod:
                 # only the mod tile (the last one) has a parity to resolve
-                idsPerUnroll = [ids[-1:] for ids in idsPerUnroll]
+                fixed = [(len(evens) - 1, evens[-1], evens[-1])]
+            else:
+                # (index, even tile of the register, tile whose register is the source)
+                fixed = [(i, t, evens[i + 1] if i + 1 < len(evens) else (pieceEnd - 1 if srcOnly else t))
+                         for i, t in enumerate(evens)]
+            # Each register is fixed at the first MFMA that uses one of its two
+            # tiles.  Its source is the next register as read, so it also has
+            # to come no later than that one's fix-up: walk the pairs from the
+            # last one down.
+            #
+            # No wait is added there.  Every read of the event is issued before
+            # the wait of the event's first consumer (`first`, which has a
+            # WaitLROp or gets one below) and that wait is for all local reads
+            # in flight, so from that MFMA on the dwords are in their registers;
+            # every other consumer comes after it in the body.
+            where = {}
+            for i, t, _ in reversed(fixed):
+                use = next((pos for pos in consumers if tilesOf(pos) & {t, t + 1}), None)
+                if use is None:
+                    self.scalePermUnsupported.add(tensor)
+                    break
+                # The MFMAs must read the registers the event wrote.
+                useMap = self._partitions[use[0]][use[1]].mfma.vgpr_tile_maps[tensor]
+                if any(useMap[ui].get(t, regs[t]) != regs[t] for ui, regs in enumerate(regsPerUnroll)):
+                    self.scalePermUnsupported.add(tensor)
+                    break
+                where[i] = min(use, where[i + 1]) if i + 1 in where else use
             if tensor in self.scalePermUnsupported:
                 continue
-            dst = fixes.setdefault(first, {})
-            if tensor in dst:
+            placed = {}
+            for i, t, src in fixed:
+                placed.setdefault(where[i], []).append((i, t, src))
+            if any(tensor in fixes.get(pos, {}) for pos in placed):
                 # Two events of one tensor landing on the same MFMA would have
                 # to be told apart by register set; not needed by any schedule.
                 self.scalePermUnsupported.add(tensor)
                 continue
-            dst[tensor] = idsPerUnroll
+            for pos, group in placed.items():
+                fixes.setdefault(pos, {})[tensor] = [[(i, regs[t], regs[src]) for i, t, src in group]
+                                                     for regs in regsPerUnroll]
+            waitAt.add(first)
             if srcOnly:
-                fixSrcOnly.setdefault(first, {})[tensor] = True
                 cutEnds.setdefault(tensor, set()).add(pieceEnd)
         for tensor in cfg.scaleGroupReadTensors:
             if tensor not in seenTensors:
@@ -3995,11 +4028,12 @@ class LogicalScheduler:
         if self.scalePermUnsupported:
             return
         cfg.scalePermCutEnds = {t: frozenset(v) for t, v in cutEnds.items()}
-        for (pi, si), regIds in fixes.items():
+        for pi, si in sorted(waitAt):
             mfma = self._partitions[pi][si].mfma
             if not any(isinstance(op, WaitLROp) for op in mfma.preOps):
                 mfma.preOps.append(WaitLROp())
-            mfma.preOps.append(ScaleFixOp(regIds=regIds, srcOnly=fixSrcOnly.get((pi, si), {})))
+        for (pi, si), tensorFixes in fixes.items():
+            self._partitions[pi][si].mfma.preOps.append(ScaleFixOp(fixes=tensorFixes))
 
     def build(self, *, stop_after: Optional[Pass] = None) -> Union[
             LogicalSchedule, AnnotatedSchedule, AugmentedSchedule, EmittedSchedule]:
@@ -4556,11 +4590,13 @@ class LogicalScheduler:
             for tensor, gran in self._lr_tensors():
                 if tensor in cfg.scalePermTensors + cfg.scaleModTensors and k % gran.k == 0:
                     m = merged_tile_map[tensor][0]
-                    fixIds[tensor] = [[m[t] for t in sorted(m) if t % 2 == 0]]
+                    ids = [m[t] for t in sorted(m) if t % 2 == 0]
+                    pairs = [(i, r, ids[i + 1] if i + 1 < len(ids) else r) for i, r in enumerate(ids)]
                     if tensor in cfg.scaleModTensors:
-                        fixIds[tensor] = [fixIds[tensor][0][-1:]]
+                        pairs = [(len(ids) - 1, ids[-1], ids[-1])]
+                    fixIds[tensor] = [pairs]
             if fixIds:
-                ops.append(ScaleFixOp(regIds=fixIds))
+                ops.append(ScaleFixOp(fixes=fixIds))
             ops.append(MaskKOp(subIterK=k,
                                vgpr_tile_map=copy.deepcopy(merged_tile_map)))
             # All partitions' MFMAs for this k, back-to-back.

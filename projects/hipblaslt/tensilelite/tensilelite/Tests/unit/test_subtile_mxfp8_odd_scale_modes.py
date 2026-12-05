@@ -220,13 +220,21 @@ def _regions(src):
     return out
 
 
+def _mfma_block(lines, at):
+    """(line of the "partition=.. subIterK=.." marker, lines of the MFMAs) of the scheduler's MFMA block around line `at`."""
+    marks = [i for i, l in enumerate(lines) if re.match(r"/\* partition=\d+ subIterK=\d+ \*/", l)]
+    start = max(i for i in marks if i <= at)
+    end = min([i for i in marks if i > at] or [len(lines)])
+    return start, [i for i in range(start, end) if lines[i].startswith("v_mfma")]
+
+
 def _fixups(text, tc):
     return [(int(m.group(6)), m.group(1), m.group(2), m.group(3), m.group(4))
             for m in _FIX.finditer(text) if m.group(5) == tc]
 
 
 def _check_region(text, tc, numTiles):
-    """A region that reads tc's scales fixes them once, right after the reads; one that does not, never."""
+    """A region that reads tc's scales fixes each register once, after the reads; one that does not, never."""
     reads = [(int(m.group(6)), m.group(1), m.group(2), int(m.group(3)))
              for m in _READ.finditer(text) if m.group(4) == tc]
     fixes = _fixups(text, tc)
@@ -290,9 +298,25 @@ def test_perm_fixup_precedes_the_first_mfma_and_operands_follow_the_even_rule(
     fixLines = [i for i, l in enumerate(lines) if _FIX.search(l)]
     readLines = [i for i, l in enumerate(lines) if "// scaleMXSA[" in l and l.startswith("ds_read_b32")]
     waitLines = [i for i, l in enumerate(lines) if "Wait for LR to complete" in l]
-    assert max(readLines) < min(fixLines) and max(fixLines) < firstMfma
+    assert max(readLines) < min(fixLines)
     assert any(max(readLines) < w < min(fixLines) for w in waitLines), "reads must have returned"
     pairReg = {g: dst for g, dst, _, _, _ in _fixups(body, "MXSA")}
+    # each register is fixed in front of the block of MFMAs (one partition's) that first uses it: the pairs of
+    # the first partition (tiles 0..2) at the top of the loop, the last pair where the second one (tiles 3, 4) starts
+    firstUse = {}
+    for i, l in enumerate(lines):
+        m = _MFMA.search(l)
+        if m:
+            firstUse.setdefault(m.group(1), (i, int(m.group(7))))
+    fixAt = {m.group(1): i for i, l in enumerate(lines) for m in [_FIX.search(l)] if m}
+    assert set(fixAt) == set(pairReg.values())
+    for reg, at in fixAt.items():
+        block, blockMfmas = _mfma_block(lines, firstUse[reg][0])
+        assert block < at < blockMfmas[0], "%s is fixed at the head of the block that first uses it" % reg
+    assert max(fixAt[pairReg[0]], fixAt[pairReg[1]]) < firstMfma == firstUse[pairReg[0]][0]
+    assert fixAt[pairReg[2]] > firstUse[pairReg[1]][0] and firstUse[pairReg[2]][1] == 4, "the last pair waits for a later partition"
+    # ... and its source register is still as read: no fix-up of a later pair comes first
+    assert [g for g, *_ in _fixups(body, "MXSA")] == [0, 1, 2]
     seen = set()
     for region in ("MAINLOOP_C0", "MAINLOOP_C1"):
         phase = region[-1]
@@ -738,6 +762,14 @@ def test_modtile_structure(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     assert reads[2][2] == "0"
     fix = re.findall(r"v_perm_b32 (v\d+), (v\d+), (v\d+), v\d+\s*// scaleMXSA\[modtile\]", body)
     assert fix == [(reads[2][0],) * 3], "one self-permute, on the mod tile's register"
+    # ... in front of the first MFMA that uses the mod tile (tile 4, in the second partition), not at the loop top
+    lines = body.splitlines()
+    fixAt = next(i for i, l in enumerate(lines) if l.startswith("v_perm_b32"))
+    mfmas = [(i, m) for i, l in enumerate(lines) for m in [_MFMA.search(l)] if m]
+    firstMod = next(i for i, m in mfmas if m.group(1) == reads[2][0])
+    block, blockMfmas = _mfma_block(lines, firstMod)
+    assert mfmas[0][0] < block < fixAt < blockMfmas[0]
+    assert int(next(m for i, m in mfmas if i == firstMod).group(7)) == 4
     assert "start-parity byte fix-up" not in src
     # even operand rule for the pair part, byte 0 of its own register for the mod tile
     regOf = {0: reads[0][0], 1: reads[0][0], 2: reads[1][0], 3: reads[1][0], 4: reads[2][0]}
