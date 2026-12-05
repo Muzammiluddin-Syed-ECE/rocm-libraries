@@ -1582,7 +1582,12 @@ def mainLoop(writer, kernel):
   # of a partitioned dimension of n tiles are, in this order:
   #   - the whole dimension;
   #   - the cuts in two at an even tile with the larger piece first, from the
-  #     largest first piece down to half the dimension.
+  #     most balanced one (the smallest first piece of at least half the
+  #     dimension) up.  The first that fits is taken, so the cut is the most
+  #     balanced one the registers allow, the same for a Stream-K and a
+  #     GlobalSplitU kernel wherever it fits both: 13 tiles are 8 + 5, 9 are
+  #     6 + 3.  (A smaller last piece measured about 2% slower on 13 and 9
+  #     tiles and no faster elsewhere.)
   # Pieces are multiples of the global-read width, as for every odd dimension
   # (MFMASchedulerConfig._normalize_partition_sizes aligns a size).
   #   "modtile": the pairs need no fix-up; the mod tile is in the last piece.
@@ -1594,7 +1599,7 @@ def mainLoop(writer, kernel):
       if t_ in scaleModeOf and any(c[idx_] != full_ for c in candidates):
         cutDim = (t_, idx_)
         other_ = candidates[0][1 - idx_]
-        sizes_ = [full_] + [s_ for s_ in range(full_ - 1, 0, -1) if s_ % SCALE_SUBTILES_PER_GROUP == 0 and 2 * s_ >= full_]
+        sizes_ = [full_] + [s_ for s_ in range(1, full_) if s_ % SCALE_SUBTILES_PER_GROUP == 0 and 2 * s_ >= full_]
         candidates = [((s_, other_) if idx_ == 0 else (other_, s_)) for s_ in sizes_]
 
   def buildSchedule(partSizeM, partSizeN):
