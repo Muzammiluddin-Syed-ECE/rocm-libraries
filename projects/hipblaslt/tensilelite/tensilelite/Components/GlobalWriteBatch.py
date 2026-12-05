@@ -47,7 +47,7 @@ from ..Common import DataDirection, SemanticVersion, isSubtileMultiDU, \
     isMxf4SubtilePath
 from ..Common.DataType import DataType
 from ..Common.Utilities import storeCachelineAlignEnabled  # also imported from here by other modules
-from .Subtile.SubtileScaleEmit import modTileDim
+from .Subtile.SubtileScaleEmit import modTileDim, modTileRequire
 from rocisa.instruction import VSubU32
 from ..Component import GlobalWriteComponents
 from ..Component import Component
@@ -5466,7 +5466,7 @@ class GlobalWriteBatchWriter:
         # what the slot's own offset (n-1 tiles) already adds.
         numWavesM, waveTilesM = modM
         if blockIdxM == waveTilesM - 1:
-          assert tt0 == blockIdxM
+          modTileRequire(self.parentWriter, tt0 == blockIdxM, "the single-tile store of slot %u is given tile %u" % (blockIdxM, tt0))
           waveM_stride_bpe = matM * bpe
           module.add(SMovB32(dst=sgpr(tmpS), src=(numWavesM - 1) * (waveTilesM - 1) * matM * bpe,
                              comment="mod tile: (W-1)*(n-1) tiles"))
@@ -5495,7 +5495,8 @@ class GlobalWriteBatchWriter:
       if modTileDim(self.parentWriter, 1) is not None:
         # "modtile" ownership: the pair part of wave w starts at tile w*(n-1); the
         # SrdD cursor carries the step onto the mod tile.
-        assert not self._subtileAbsRowAddr
+        modTileRequire(self.parentWriter, not self._subtileAbsRowAddr,
+                       "the SrdD cursor carries the step onto the mod tile, and absolute row addressing does not walk it")
         waveN_stride_bpe = (self.kernel["MIWaveTile"][1] - 1) * matN * bpe
       module.add(VLShiftRightB32(dst=vgpr(vPack+3), shiftHex=wsLog2, src=vgpr("Serial"),
                                  comment=f"waveId = Serial >> {wsLog2}"))

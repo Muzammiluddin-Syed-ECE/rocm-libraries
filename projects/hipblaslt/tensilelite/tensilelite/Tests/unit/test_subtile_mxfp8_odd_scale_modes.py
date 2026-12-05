@@ -123,7 +123,9 @@ def test_perm_applied_twice_corrupts_a_mid_group_start():
 # ---------------------------------------------------------------------------
 def _kernel(waveTile, pt=None):
     return {"MIWaveTile": list(waveTile), "UseSubtileImpl": True,
-            "ProblemType": pt or {"TransposeA": True, "TransposeB": False}}
+            "ProblemType": pt or {"TransposeA": True, "TransposeB": False},
+            # what the "modtile" rule reads of a kernel (as an mxfp8 TN kernel has them)
+            "_ABTilePairA": "AB_B8", "_ABTilePairB": "AB_B8", "PackedC1IndicesX": [1], "CompactLoopStore": False}
 
 
 def _writer(kernel):
@@ -843,8 +845,83 @@ def test_modtile_needs_the_global_read_path_that_remaps_the_rows(_gp_gfx950, gfx
     import tensilelite.Components.Subtile.SubtileGREmit as GR
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
     monkeypatch.setattr(GR, "_grModTile", lambda writer, tileInfo: None)
-    with pytest.raises(AssertionError, match='"modtile" on dimension 0, but its global read does not follow the ownership'):
+    with pytest.raises(SSE.OddScaleSchemeError, match='Cijk_.*: "modtile" on dimension 0, but its global read does not follow the ownership'):
         _emit(gfx950_iim, assembler, _ODD_M5_2W)
+
+
+def test_modtile_rule_needs_a_row_major_global_read(monkeypatch):
+    """Which global read a kernel takes is in its parameters: refused before anything is emitted."""
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    k = lambda waveTile, **over: dict(_vector_kernel(waveTile, (2, 2)), **over)
+    assert SSE.oddScaleSchemes(k((5, 5))) == ("modtile", "modtile")
+    # a tensor read along its free dimension (TLU=1 geometry), on the dimension that would take "modtile"
+    with pytest.raises(SSE.OddScaleSchemeError, match="dimension 0 has 5 tiles on 2 waves, but its global read does not follow "
+                                                      "the ownership .A is read along the free dimension, AB_B16_TLU1."):
+        SSE.oddScaleSchemes(k((5, 4), _ABTilePairA="AB_B16_TLU1"))
+    with pytest.raises(SSE.OddScaleSchemeError, match="dimension 1 has 5 tiles on 2 waves, but its global read does not follow "
+                                                      "the ownership .B is read along the free dimension"):
+        SSE.oddScaleSchemes(k((4, 5), _ABTilePairB="AB_B16_TLU1"))
+    # ... and no concern of the other dimension, or of a dimension the rule gives "perm"
+    assert SSE.oddScaleSchemes(k((5, 4), _ABTilePairB="AB_B16_TLU1")) == ("modtile", None)
+    assert SSE.oddScaleSchemes(dict(k((5, 4), _ABTilePairA="AB_B16_TLU1"), MIWaveGroup=[1, 2])) == ("perm", None)
+    # TDM reads do not go through the per-strip offsets at all
+    for tdm in ({"enableTDMA": True, "enableTDMB": True}, {"enableTDMA": True}):
+        with pytest.raises(SSE.OddScaleSchemeError, match="its global read .TDM. does not follow the ownership"):
+            SSE.oddScaleSchemes(k((5, 4), **tdm))
+    assert SSE.oddScaleSchemes(k((5, 4), enableTDMA=False, enableTDMB=False)) == ("modtile", None)
+
+
+def test_modtile_rule_needs_the_plain_column_cursor_on_n(monkeypatch):
+    """ "modtile" on N steps the store's column cursor onto the mod tile: one packed column index, no CompactLoopStore."""
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    k = lambda waveTile, **over: dict(_vector_kernel(waveTile, (2, 2)), **over)
+    with pytest.raises(SSE.OddScaleSchemeError, match="dimension 1 has 5 tiles on 2 waves, but its store walks 2 packed column indices"):
+        SSE.oddScaleSchemes(k((4, 5), PackedC1IndicesX=[1, 2]))
+    with pytest.raises(SSE.OddScaleSchemeError, match="dimension 1 has 5 tiles on 2 waves, but CompactLoopStore"):
+        SSE.oddScaleSchemes(k((4, 5), CompactLoopStore=True))
+    with pytest.raises(SSE.OddScaleSchemeError, match="dimension 1 .* CompactLoopStore"):
+        SSE.oddScaleSchemes(k((5, 5), CompactLoopStore=True))
+    # the M ownership does not use the column cursor
+    assert SSE.oddScaleSchemes(k((5, 4), PackedC1IndicesX=[1, 2], CompactLoopStore=True)) == ("modtile", None)
+    assert SSE.oddScaleSchemes(k((5, 5), CompactLoopStore=True, MIWaveGroup=[2, 1])) == ("modtile", "perm")
+
+
+@pytest.mark.parametrize("mode", ["perm", "modtile"])
+def test_scale_schemes_are_refused_on_the_mxfp4_subtile_path(monkeypatch, mode):
+    """The MXFP4 path knows nothing of the schemes: an error (also under python -O), and only where a scheme would apply."""
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, mode)
+    monkeypatch.setattr(SSE, "isMxf4SubtilePath", lambda kernel: True)
+    with pytest.raises(SSE.OddScaleSchemeError, match="does not apply to the MXFP4 subtile path"):
+        SSE.oddScaleSchemes(_vector_kernel((5, 4), (2, 2)))
+    with pytest.raises(SSE.OddScaleSchemeError, match="^some_kernel: the odd MIWaveTile scale scheme"):
+        SSE.oddScaleSchemes(_vector_kernel((4, 5), (2, 2)), "some_kernel")
+    assert SSE.oddScaleSchemes(_vector_kernel((4, 4), (2, 2))) == (None, None)
+    monkeypatch.delenv(SSE.ODD_SCALE_MODE_ENV)
+    assert SSE.oddScaleSchemes(_vector_kernel((5, 4), (2, 2))) == ("pertile", None)
+
+
+def test_modtile_checks_are_not_assertions(monkeypatch):
+    """The checks hold with assertions compiled out (python -O): the modules are compiled at optimisation level 1 and run."""
+    import tensilelite.Components.Subtile.Kernel as SK
+    monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
+    namespace = {"__name__": SSE.__name__, "__package__": SSE.__package__}
+    exec(compile(open(SSE.__file__).read(), SSE.__file__, "exec", optimize=1), namespace)
+    refused = namespace["OddScaleSchemeError"]
+    k = lambda waveTile, **over: dict(_vector_kernel(waveTile, (2, 2)), **over)
+    assert namespace["oddScaleSchemes"](k((5, 4))) == ("modtile", None)
+    for kernel in (k((5, 4), _ABTilePairA="AB_B16_TLU1"), k((4, 5), CompactLoopStore=True), k((4, 5), PackedC1IndicesX=[1, 2]),
+                   _vector_kernel((4, 5), (2, 2), UseBias=2), _vector_kernel((4, 5), (2, 2), UseScaleAlphaVec=3)):
+        with pytest.raises(refused):
+            namespace["oddScaleSchemes"](kernel)
+    namespace["isMxf4SubtilePath"] = lambda kernel: True
+    with pytest.raises(refused, match="MXFP4"):
+        namespace["oddScaleSchemes"](k((5, 4)))
+    # an emission-time requirement raises as well
+    writer = types.SimpleNamespace(states=types.SimpleNamespace(kernelName="some_kernel"))
+    namespace["modTileRequire"](writer, True, "holds")
+    with pytest.raises(refused, match='^some_kernel: "modtile": does not hold$'):
+        namespace["modTileRequire"](writer, False, "does not hold")
+    assert SK.OddScaleSchemeError is SSE.OddScaleSchemeError
 
 
 def _problem_type(dest):

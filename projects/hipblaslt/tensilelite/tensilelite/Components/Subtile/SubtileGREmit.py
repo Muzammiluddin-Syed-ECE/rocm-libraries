@@ -692,8 +692,10 @@ def _grComputeSubtileOffsets_legacy(writer, module, tileInfo):
       # same register.
       numWaves, waveTiles = modTile
       mmaRows = int(tileInfo.mmaTileShape[0])
-      assert rl.is_sgpr and rowOffset == mmaRows and regId == waveTiles - 1 and tileInfo.loadRatioGR <= 1.0, \
-          "%s: modtile needs one global-read strip register per tile" % tc
+      from .SubtileScaleEmit import modTileRequire
+      modTileRequire(writer, rl.is_sgpr and rowOffset == mmaRows and regId == waveTiles - 1 and tileInfo.loadRatioGR <= 1.0,
+                     "the global read of %s needs one strip offset per tile, in an sgpr (strip %u of %u, %u rows, load ratio %s, %s)"
+                     % (tc, regId, waveTiles, rowOffset, tileInfo.loadRatioGR, "sgpr" if rl.is_sgpr else "vgpr"))
       wavesPerPartition = int(2 * tileInfo.loadRatioGR)
       shift = int(writer.states.kernel["WavefrontSize"]).bit_length() - 1 + wavesPerPartition.bit_length() - 1
       stmp = writer.sgprPool.checkOut(1, tag="_grComputeSubtileOffsets_legacy_modTile")

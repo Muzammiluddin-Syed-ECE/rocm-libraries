@@ -29,6 +29,7 @@ from rocisa.instruction import (
 )
 from ...Common import isMxf4SubtilePath
 from ...Common.ScaleAlphaVec import scaleAlphaVectorMode
+from .SubtileGeometry import GRTag_TLU1
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +106,17 @@ class OddScaleSchemeError(Exception):
   """
 
 
+def modTileRequire(writer, condition, what: str):
+  """A condition the code emitted for the "modtile" ownership relies on; when it does not hold, an error naming the kernel and `what` (the failure).
+
+  What a kernel's parameters decide is refused before anything is emitted
+  (_modTileRefusal); this is for what only the emission knows.  Not an
+  assert: it has to hold under python -O as well.
+  """
+  if not condition:
+    raise OddScaleSchemeError("%s: \"modtile\": %s" % (writer.states.kernelName, what))
+
+
 def scalePermSelector(parity: int) -> int:
   """v_perm_b32 selector of the "perm" fix-up for start parity 0 or 1."""
   return SCALE_PERM_SEL_IDENTITY + parity * SCALE_PERM_SEL_DELTA
@@ -162,6 +174,21 @@ def _modTileRefusal(kernel, dim: int):
             % (pt.get("UseBias", 0), pt.get("UseScaleAlphaVec", 0), pt.get("UseScaleAB", 0)))
   if pt.get("UseScaleAB") == "Vector":
     return "the ScaleAVec read of a mod tile (UseScaleAB=Vector) has not been run"
+  # The ownership is realised in the rows a global-read strip fetches, by the
+  # row-major read with one offset register per strip
+  # (SubtileGREmit._grComputeSubtileOffsets_legacy) and by nothing else.
+  tc = "AB"[dim]
+  if kernel.get("enableTDMA") or kernel.get("enableTDMB"):
+    return "its global read (TDM) does not follow the ownership"
+  from .Kernel import selectABGeometry    # (Kernel imports this module)
+  if isinstance(selectABGeometry(kernel, tc).gr.tag, GRTag_TLU1):
+    return "its global read does not follow the ownership (%s is read along the free dimension, %s)" % (tc, kernel["_ABTilePair%s" % tc])
+  if dim == 1:
+    # the store's column cursor (row pointers, SrdC / SrdD) steps onto the mod tile and back
+    if len(kernel["PackedC1IndicesX"]) != 1:
+      return "its store walks %d packed column indices, not one" % len(kernel["PackedC1IndicesX"])
+    if kernel["CompactLoopStore"]:
+      return "CompactLoopStore does not step its column cursor onto the mod tile"
   return None
 
 
@@ -189,7 +216,9 @@ def oddScaleScheme(kernel, dim: int) -> str:
     return "pertile"
   # Odd tiles are an mxfp8 feature (Solution validation); the MXFP4 path's
   # deferred address setup and staged stores know nothing of these schemes.
-  assert not isMxf4SubtilePath(kernel), "odd MIWaveTile scale schemes do not apply to the MXFP4 subtile path"
+  if isMxf4SubtilePath(kernel):
+    raise OddScaleSchemeError("the odd MIWaveTile scale scheme \"%s\" (dimension %d, %d tiles per wave) does not apply "
+                              "to the MXFP4 subtile path" % (mode, dim, waveTiles))
   if mode == "modtile":
     if int(kernel["MIWaveGroup"][dim]) < 2:
       return "perm"       # the mod tiles are what several waves share

@@ -29,7 +29,7 @@ from rocisa.instruction import MacroInstruction, SAddCU32, SAddU32, SAndB32, \
     VMadI32I24, VMovB32, VMulLOU32, VSubI32, VSubU32
 from rocisa.functions import vectorAddMultiplyBpe, vectorMultiply64Bpe
 from .ExecutionPolicy import isPersistent
-from .Components.Subtile.SubtileScaleEmit import modTileDim
+from .Components.Subtile.SubtileScaleEmit import modTileDim, modTileRequire
 from .Common import INDEX_CHARS, DataDirection, log2
 
 ##############################################################################
@@ -274,7 +274,7 @@ class AddrCalculation:
             if self._modTileStep(kernel, 0):
                 # "modtile" ownership: this slot is the wave's mod tile; the range
                 # mask and the address both derive from this coordinate.
-                assert self.coord0Vgpr == tmpVgpr
+                modTileRequire(kw, self.coord0Vgpr == tmpVgpr, "the coord0 of the mod slot is the shared coord0 register, not a copy that can be moved onto the mod tile")
                 sMod, sModOwned = self._modTileWaveDistance(module, kernel, 0, 1)
                 module.add(VAddU32(dst=vgpr(self.coord0Vgpr), src0=vgpr(self.coord0Vgpr), src1=sgpr(sMod),
                                    comment="coord0 of the wave's mod tile"))
@@ -774,7 +774,7 @@ class AddrCalculation:
                 step = self._modTileStep(kernel, 1, self.rowInc)
                 if step:
                     # "modtile" ownership along N: the row pointers onto / off the wave's mod tile
-                    assert len(kernel["PackedC1IndicesX"]) == 1
+                    modTileRequire(kw, len(kernel["PackedC1IndicesX"]) == 1, "the row pointers cannot step onto the mod tile along %d packed column indices" % len(kernel["PackedC1IndicesX"]))
                     strideChar = kw.states.indexChars[kernel["PackedC1IndicesX"][0]]
                     inst = VAddU32 if step > 0 else VSubU32
                     sMod, sModOwned = self._modTileWaveDistance(module, kernel, 1, 1)
@@ -1099,7 +1099,9 @@ class AddrCalculation:
                 if modN is not None and numRows:
                     _, waveTilesN = modN
                     matN = kernel["MatrixInstN"]
-                    assert not kernel["CompactLoopStore"] and dst == -1
+                    modTileRequire(self.kernelWriter, not kernel["CompactLoopStore"] and dst == -1,
+                                   "the Srd%s row increment is not the in-place one (CompactLoopStore %s, destination %s)"
+                                   % (tc, kernel["CompactLoopStore"], dst))
                     onMod = self.coordOffset1 // matN == waveTilesN - 1
                     wasOnMod = (self.coordOffset1 - numRows) // matN == waveTilesN - 1
                     if onMod != wasOnMod:

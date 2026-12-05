@@ -630,7 +630,8 @@ class TileInfo:
       # decision (SubtileScaleEmit.oddScaleSchemes, made in _initKernel).
       # "pertile" is the per-tile read described above.
       self.scaleMode           = writer.states.oddScaleScheme[0 if isA else 1] if self.perTileScale else "pertile"
-      assert self.scaleMode is not None, "scale%s: no scale scheme decided for an odd dimension" % tc
+      if self.scaleMode is None:
+        raise OddScaleSchemeError("%s: scale%s: no scale scheme decided for an odd dimension" % (writer.states.kernelName, tc))
       self.loadRatioGR         = 0
       self.numGRPerSubtile     = 1
       self.numGRTotal          = 1  # one buffer_load covers the full scale tile grid
@@ -1684,9 +1685,13 @@ def mainLoop(writer, kernel):
     if ti is None:
       continue
     if ti.scaleMode == "modtile":
-      # the ownership is realised in the global-read rows by one path only
-      assert dim in writer.states.modTileGlobalReadDims, \
-          "%s: \"modtile\" on dimension %d, but its global read does not follow the ownership" % (writer.states.kernelName, dim)
+      # The ownership is realised in the global-read rows by one path only.
+      # Which path a kernel takes is refused up front where its parameters
+      # decide it (SubtileScaleEmit._modTileRefusal); this is the emitted
+      # code agreeing with that.
+      if dim not in writer.states.modTileGlobalReadDims:
+        raise OddScaleSchemeError("%s: \"modtile\" on dimension %d, but its global read does not follow the ownership"
+                                  % (writer.states.kernelName, dim))
   scheduler.allocVgprTiles(writer, tiA, tiB,
                            scaleTileInfoA=scaleTiA, scaleTileInfoB=scaleTiB)
   dtileInfo = writer.states.d.tileInfo
