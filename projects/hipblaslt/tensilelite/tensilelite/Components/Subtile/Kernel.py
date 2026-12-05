@@ -388,6 +388,12 @@ AB_GEOMETRY_MAP = {
   **{abB4Tlu1Name(stack): _abB4Tlu1(stack) for stack in AB_B4_TLU1_STACKS},
 }
 
+# Vgprs the partition search of an odd scale dimension leaves free on top of
+# the loop's tiles (see mainLoop): the scratch of the tail's iteration count
+# (GSU.py tailLoopNumIter).
+_CUT_SEARCH_SCRATCH_VGPRS = 2
+
+
 def selectABGeometry(kernel: dict, tc: str) -> ABTilePair:
   """Return the ABTilePair selected by Solution.py for tc ('A' or 'B')."""
   key = kernel[f"_ABTilePair{tc}"]
@@ -1648,12 +1654,22 @@ def mainLoop(writer, kernel):
     scheduler.build()
     return scheduler
 
-  def fitsBudget(scheduler):
-    return vgprUsed + scheduler.getNumVgpr(tiA, tiB, scaleTiA, scaleTiB) <= vgprBudget
+  def fitsBudget(scheduler, scratch=0):
+    return vgprUsed + scheduler.getNumVgpr(tiA, tiB, scaleTiA, scaleTiB) + scratch <= vgprBudget
 
   # The first candidate that fits the registers; the last one built when none
   # does (the register overflow is then reported where it happens).
+  #
+  # The cut of an odd scale dimension is chosen among more candidates than a
+  # kernel otherwise has, and the largest first piece that fits wins.  The
+  # loop holds its tiles while the tail's iteration count is computed, which
+  # takes scratch vgprs of its own (two with GlobalSplitU, GSU.py
+  # tailLoopNumIter); a cut that fits the tiles exactly then overflows the
+  # kernel.  So a cut has to leave that scratch free; only when none does,
+  # the first that fits the tiles alone is taken.
+  cutScratch = _CUT_SEARCH_SCRATCH_VGPRS if cutDim is not None else 0
   scheduler, chosen, fits, refused = None, None, False, []
+  tight = None    # first cut that fits the tiles but not the scratch
   for partSizeM, partSizeN in candidates:
     try:
       candidate = buildSchedule(partSizeM, partSizeN)
@@ -1668,11 +1684,16 @@ def mainLoop(writer, kernel):
           partSizeM, partSizeN, ", ".join("\"%s\" on %s" % (scaleModeOf[t], t) for t in sorted(candidate.scalePermUnsupported))))
       continue
     scheduler, chosen = candidate, (partSizeM, partSizeN)
-    if fitsBudget(scheduler):
+    if fitsBudget(scheduler, cutScratch):
       fits = True
       break
-    refused.append("%r x %r: %d vgprs, %d available" % (
-        partSizeM, partSizeN, scheduler.getNumVgpr(tiA, tiB, scaleTiA, scaleTiB), vgprBudget - vgprUsed))
+    if cutScratch and tight is None and fitsBudget(scheduler):
+      tight = (scheduler, chosen)
+    refused.append("%r x %r: %d vgprs%s, %d available" % (
+        partSizeM, partSizeN, scheduler.getNumVgpr(tiA, tiB, scaleTiA, scaleTiB),
+        " + %d scratch" % cutScratch if cutScratch else "", vgprBudget - vgprUsed))
+  if not fits and tight is not None:
+    (scheduler, chosen), fits = tight, True
   if scheduler is None or (cutDim is not None and not fits):
     # No schedule for the scale scheme decided for this kernel: an error, the
     # kernel is not generated with another scheme.

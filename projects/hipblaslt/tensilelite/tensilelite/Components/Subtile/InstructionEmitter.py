@@ -194,6 +194,11 @@ class InstructionEmitter:
             if self.hasScale:
                 scaleGroupA = (a // self.config.lrSA.mn) * self.config.lrSA.mn
                 scaleGroupB = (b // self.config.lrSB.mn) * self.config.lrSB.mn
+                # group-read tensors: the pair's dword sits in the even tile's register
+                if 'SA' in self._scalePermTensors:
+                    scaleGroupA = a - (a % SCALE_SUBTILES_PER_GROUP)
+                if 'SB' in self._scalePermTensors:
+                    scaleGroupB = b - (b % SCALE_SUBTILES_PER_GROUP)
                 scaleATile = self.vgprTilesSA[tile_maps['SA'][scaleGroupA]]
                 scaleBTile = self.vgprTilesSB[tile_maps['SB'][scaleGroupB]]
                 scaleAVgpr = next(iter(scaleATile))
@@ -205,13 +210,10 @@ class InstructionEmitter:
                 # Per-tile scale read already rotated the tile's byte to byte 0.
                 mSelA = 0 if self.tileInfoMap['SA'].perTileScale else (a % mShapeA)
                 mSelB = 0 if self.tileInfoMap['SB'].perTileScale else (b % mShapeB)
-                # "perm": the pair's dword sits in the even tile's register and
-                # is in the even-tile byte order after the fix-up.
+                # ... and is in the even-tile byte order after the fix-up
                 if 'SA' in self._scalePermTensors:
-                    scaleAVgpr = next(iter(self.vgprTilesSA[tile_maps['SA'][a - (a % 2)]]))
                     mSelA = a % SCALE_SUBTILES_PER_GROUP
                 if 'SB' in self._scalePermTensors:
-                    scaleBVgpr = next(iter(self.vgprTilesSB[tile_maps['SB'][b - (b % 2)]]))
                     mSelB = b % SCALE_SUBTILES_PER_GROUP
                 sAsel = mSelA + mShapeA * (scalePhase % kShapeA)
                 sBsel = mSelB + mShapeB * (scalePhase % kShapeB)

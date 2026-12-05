@@ -332,8 +332,9 @@ class SchedulerConfig:
     # "perm" scheme (SubtileScaleEmit.oddScaleScheme): the local reads
     # are one aligned dword per tile pair, into the even tile's register, and a
     # ScaleFixOp rotates the bytes of a wave that starts mid-group before the
-    # first MFMA that consumes them.  The granularity stays one register per
-    # tile (lrS*.mn == 1); the odd tiles' registers are idle.
+    # first MFMA that consumes them.  The granularity of the read placement
+    # stays one tile (lrS*.mn == 1); registers are assigned per pair
+    # (LogicalScheduler._reg_tile).
     scalePermTensors: tuple = ()
     # Scale tensors on the "modtile" scheme: the waves' pair parts start on a
     # group boundary (plain even reads and operands); only the last tile, the
@@ -1134,8 +1135,38 @@ class LogicalScheduler:
         self.scalePermUnsupported: set = set()
         # the part of it that _attach_scale_fix_ops added (redone when the pass is)
         self._scaleFixUnserved: set = set()
+        self._scalePieceEndTiles: dict = {}
 
     # ── Place LRs ─────────────────────────────────────────
+
+    def _reg_tile(self, tensor: str, t: int) -> int:
+        """The tile whose register tile t of `tensor` is read into and used from: the key registers are assigned by.
+
+        A tensor is read at its granularity, one register per `mn` tiles.  A
+        group-read scale tensor (odd tile count, "perm" / "modtile") keeps a
+        granularity of one tile for the placement of its reads, but reads one
+        dword per tile pair into one register: both tiles of a pair have the
+        even tile's.  The exception is the odd tile that ends a piece of a
+        "perm" dimension read in pieces: it has a register of its own, which
+        takes the dword of the group behind the piece (_attach_scale_fix_ops).
+        """
+        cfg = self.config
+        if tensor in cfg.scaleGroupReadTensors:
+            return t if t in self._scale_piece_end_tiles(tensor) else t - (t % 2)
+        mn = {'A': cfg.lrA, 'B': cfg.lrB, 'SA': cfg.lrSA, 'SB': cfg.lrSB}[tensor].mn
+        return (t // mn) * mn
+
+    def _scale_piece_end_tiles(self, tensor: str) -> frozenset:
+        """Last tiles of the pieces, but the last piece, a "perm" scale dimension is read in."""
+        cached = self._scalePieceEndTiles.get(tensor)
+        if cached is None:
+            cfg = self.config
+            ends = set()
+            if tensor in cfg.scalePermTensors and not cfg.dualPeriodScale:
+                prefix = cfg._prefixM if tensor == 'SA' else cfg._prefixN
+                ends = {b - 1 for b in prefix[1:-1]}
+            cached = self._scalePieceEndTiles[tensor] = frozenset(ends)
+        return cached
 
     def _partition_tile_range(self, pi: int) -> dict:
         """Return {'A': (start, end), 'B': (start, end)} for partition pi.
@@ -1683,7 +1714,7 @@ class LogicalScheduler:
                     tileRange = slot.mfma.tileA if side == 'A' else slot.mfma.tileB
                     gran = lr_grans[tensor]
                     for t in tileRange.tileId_list:
-                        group = (t // gran.mn) * gran.mn
+                        group = self._reg_tile(tensor, t)
                         k_chunk = (k // gran.k) * gran.k
                         last_read[(tensor, group, k_chunk)] = pos
 
@@ -1739,7 +1770,7 @@ class LogicalScheduler:
                             gran = lr_grans[tensor]
                             tile_map = {}
                             for t in tileRange.tileId_list:
-                                group = (t // gran.mn) * gran.mn
+                                group = self._reg_tile(tensor, t)
                                 k_chunk = (k // gran.k) * gran.k
                                 key = (tensor, group, k_chunk)
                                 if key not in active:
@@ -1750,7 +1781,8 @@ class LogicalScheduler:
                                             active[pad_key] = pools[tensor].alloc()
                                 tile_map[group] = active[key]
                             if tensor in cfg.scaleGroupReadTensors and any(
-                                    t - (t % 2) not in tile_map for t in tileRange.tileId_list):
+                                    t - (t % 2) not in tileRange.tileId_list for t in tileRange.tileId_list):
+                                # a pair split between two MFMA blocks: its register is assigned by one of them
                                 self.scalePermUnsupported.add(tensor)
                             slot.mfma.vgpr_tile_maps.setdefault(tensor, []).append(tile_map)
 
@@ -1763,7 +1795,10 @@ class LogicalScheduler:
                         tile_map = {}
                         seen_keys = set()
                         for t in lr.tiles.tileId_list:
-                            group = (t // gran.mn) * gran.mn
+                            group = self._reg_tile(tensor, t)
+                            if group != t and tensor in cfg.scaleGroupReadTensors:
+                                # the odd tile of a pair: its dword is the one the even tile's read fetches
+                                continue
                             for lk in lr.tiles.subIterK_list:
                                 k_chunk = (lk // gran.k) * gran.k
                                 key = (tensor, group, k_chunk)
@@ -1901,9 +1936,7 @@ class LogicalScheduler:
             for tensor in self.tensors:
                 side = TENSOR_SIDE[tensor]
                 start, end = part_ranges[pi][side]
-                gran = lr_grans[tensor]
-                groups = sorted(set(
-                    (t // gran.mn) * gran.mn for t in range(start, end)))
+                groups = sorted(set(self._reg_tile(tensor, t) for t in range(start, end)))
                 if use_global_pos[tensor]:
                     for g in groups:
                         if g not in group_to_pos[tensor]:
@@ -2002,22 +2035,16 @@ class LogicalScheduler:
                                          else slot.mfma.tileB)
                             tile_map = {}
                             for t in tileRange.tileId_list:
-                                group = (t // gran.mn) * gran.mn
+                                group = self._reg_tile(tensor, t)
                                 pos = group_to_pos[tensor][group]
                                 tile_map[group] = _tile_id(tensor, set_idx, pos)
-                            if tensor in cfg.scaleGroupReadTensors:
+                            if tensor in cfg.scaleGroupReadTensors and not use_global_pos[tensor] and any(
+                                    t - (t % 2) not in tileRange.tileId_list for t in tileRange.tileId_list):
                                 # A group-read tile uses the register of its
-                                # pair's even tile, which a partition boundary
-                                # can put outside this MFMA's own range.
-                                for t in tileRange.tileId_list:
-                                    base = t - (t % 2)
-                                    if base in tile_map:
-                                        continue
-                                    if not use_global_pos[tensor]:
-                                        self.scalePermUnsupported.add(tensor)
-                                        continue
-                                    tile_map[base] = _tile_id(
-                                        tensor, set_idx, group_to_pos[tensor][base])
+                                # pair's even tile.  A partition boundary can
+                                # put that tile outside this MFMA's own range,
+                                # where partition-local positions do not reach.
+                                self.scalePermUnsupported.add(tensor)
                             slot.mfma.vgpr_tile_maps.setdefault(
                                 tensor, []).append(tile_map)
 
@@ -2031,7 +2058,7 @@ class LogicalScheduler:
 
                         tile_map = {}
                         for t in lr.tiles.tileId_list:
-                            group = (t // gran.mn) * gran.mn
+                            group = self._reg_tile(tensor, t)
                             if group in tile_map:
                                 continue
                             pos = group_to_pos[tensor][group]
@@ -7928,20 +7955,13 @@ class LogicalScheduler:
             for tensor, gran in lr_grans.items():
                 side = TENSOR_SIDE[tensor]
                 start, end = part_ranges[pi][side]
-                groups = sorted({(t // gran.mn) * gran.mn
-                                 for t in range(start, end)})
+                groups = sorted({self._reg_tile(tensor, t) for t in range(start, end)})
                 m = {}
                 for g in groups:
                     if g not in group_id[tensor]:
                         group_id[tensor][g] = len(group_id[tensor])
                     m[g] = group_id[tensor][g]
                 tile_maps[pi][tensor] = [m]
-        for tensor in cfg.scaleGroupReadTensors:
-            # a group-read tile uses the register of its pair's even tile
-            for pi in range(numP):
-                m = tile_maps[pi][tensor][0]
-                for g in list(m):
-                    m.setdefault(g - (g % 2), group_id[tensor][g - (g % 2)])
         peaks = {t: len(group_id[t]) for t in lr_grans}
         return tile_maps, peaks
 

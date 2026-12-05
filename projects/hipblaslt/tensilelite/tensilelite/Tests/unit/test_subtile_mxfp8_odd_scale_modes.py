@@ -1098,12 +1098,24 @@ def test_modtile_single_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     assert part != _emit(gfx950_iim, assembler, [16, 16, 128, 1, 1, 11, 4, 2, 2], **_DU256)
 
 
+def _only_piece_lists_fit(m):
+    """Make every partition given as sizes exceed the register budget, so the search reaches the piece lists."""
+    import tensilelite.Components.Subtile.LogicalScheduler as LS
+    real = LS.LogicalScheduler.getNumVgpr
+    def need(self, *args, **kwargs):
+        cfg = self.config
+        if isinstance(cfg.partitionSizeM, list) or isinstance(cfg.partitionSizeN, list):
+            return real(self, *args, **kwargs)
+        return 10 ** 6
+    m.setattr(LS.LogicalScheduler, "getNumVgpr", need)
+
+
 def test_partition_candidate_that_does_not_converge(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     """The scheduler says "no schedule for this candidate" with its own exception; only a piece list may be skipped for it."""
     import tensilelite.Components.Subtile.LogicalScheduler as LS
     assert not issubclass(LS.ScheduleNotConverged, AssertionError)
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
-    mi = [16, 16, 128, 1, 1, 13, 5, 2, 2]      # needs the piece list 6 + 7
+    mi = [16, 16, 128, 1, 1, 13, 5, 2, 2]      # the piece list 6 + 7 is its last candidate
     real = LS.LogicalScheduler._assign_vgpr_tiles_free_list_pass
     def lists_fail(self, pad_short_partitions):
         cfg = self.config
@@ -1111,6 +1123,7 @@ def test_partition_candidate_that_does_not_converge(_gp_gfx950, gfx950_iim, asse
             return False
         return real(self, pad_short_partitions)
     with monkeypatch.context() as m:
+        _only_piece_lists_fit(m)
         m.setattr(LS.LogicalScheduler, "_assign_vgpr_tiles_free_list_pass", lists_fail)
         with pytest.raises(SSE.OddScaleSchemeError) as err:
             _emit(gfx950_iim, assembler, mi, **_DU256)
@@ -1131,14 +1144,18 @@ def test_partition_candidate_that_does_not_converge(_gp_gfx950, gfx950_iim, asse
 
 
 @pytest.mark.parametrize("mi,tc", [([16, 16, 128, 1, 1, 13, 5, 2, 2], "MXSA"), ([16, 16, 128, 1, 1, 5, 13, 2, 2], "MXSB")])
-def test_modtile_single_period_cut_below_half(_gp_gfx950, gfx950_iim, assembler, monkeypatch, mi, tc):
-    """13 tiles next to 5 (65 per wave): no cut with the larger piece first fits the registers; 6 + 7 does."""
+@pytest.mark.parametrize("pieceList", [False, True])
+def test_modtile_single_period_cut_below_half(_gp_gfx950, gfx950_iim, assembler, monkeypatch, mi, tc, pieceList):
+    """13 tiles next to 5 (65 per wave) are cut at 8 + 5; where no cut with the larger piece first fits the registers, at 6 + 7."""
     monkeypatch.setenv(SSE.ODD_SCALE_MODE_ENV, "modtile")
-    src = _emit(gfx950_iim, assembler, mi, **_DU256)
+    with monkeypatch.context() as m:
+        if pieceList:
+            _only_piece_lists_fit(m)
+        src = _emit(gfx950_iim, assembler, mi, **_DU256)
     assert "start-parity byte fix-up" not in src
     assert "scaleMXSA[modtile]: byte fix-up" in src and "scaleMXSB[modtile]: byte fix-up" in src
     body = _regions(src)["MAINLOOP_C0"]
-    # two read events: tiles 0..5 (three pair dwords), and tiles 6..12 (three pair dwords and the mod tile)
+    # two read events, whatever the cut (8 + 5 or 6 + 7): six pair dwords and the mod tile in all
     reads = re.findall(r"// scale%s\[(group\d|modtile),K=0\]" % tc, body)
     assert sorted(reads) == sorted(["group0", "group1", "group2", "group3", "group4", "group5", "modtile"]), reads
     assert len(re.findall(r"v_perm_b32 .*// scale%s\[modtile\]" % tc, body)) == 1
@@ -1314,28 +1331,27 @@ _T5x13 = [16, 16, 128, 1, 1, 5, 13, 2, 2]     # MT160x416
 
 
 @pytest.mark.parametrize("mi,mode,over,partition,passedOver", [
-    # 13 tiles on two waves next to 5 (DepthU 256): the register budget decides between 8 + 5 and 6 + 7
-    (_T13x5, "modtile", _DU256, ([6, 7], 5), ["13 x 5: 324 vgprs, 229 available", "12 x 5: 295 vgprs, 229 available",
-                                              "10 x 5: 263 vgprs, 229 available", "8 x 5: 231 vgprs, 229 available"]),
-    (_T5x13, "modtile", _DU256, (5, [6, 7]), ["5 x 13: 324 vgprs, 229 available", "5 x 12: 295 vgprs, 229 available",
-                                              "5 x 10: 263 vgprs, 229 available", "5 x 8: 231 vgprs, 229 available"]),
-    # "perm" on one dimension, "modtile" on the other: 8 + 5 fits exactly
-    (_T13x5, "modtile,perm", _DU256, (8, 5), ["13 x 5: 324 vgprs, 231 available", "12 x 5: 295 vgprs, 231 available",
-                                              "10 x 5: 263 vgprs, 231 available"]),
-    (_T5x13, "modtile,perm", _DU256, (5, 8), ["5 x 13: 324 vgprs, 231 available", "5 x 12: 295 vgprs, 231 available",
-                                              "5 x 10: 263 vgprs, 231 available"]),
-    (_T13x5, "perm,modtile", _DU256, (8, 5), ["13 x 5: 324 vgprs, 231 available", "12 x 5: 295 vgprs, 231 available",
-                                              "10 x 5: 263 vgprs, 231 available"]),
-    (_T5x13, "perm,modtile", _DU256, (5, 8), ["5 x 13: 324 vgprs, 231 available", "5 x 12: 295 vgprs, 231 available",
-                                              "5 x 10: 263 vgprs, 231 available"]),
-    (_T13x5, "perm", _DU256, (8, 5), ["13 x 5: 324 vgprs, 233 available", "12 x 5: 295 vgprs, 233 available",
-                                      "10 x 5: 263 vgprs, 233 available"]),
+    # 13 tiles on two waves next to 5 (DepthU 256): 8 + 5 in every scheme combination
+    (_T13x5, "modtile", _DU256, (8, 5), ["13 x 5: 308 vgprs + 2 scratch, 229 available", "12 x 5: 285 vgprs + 2 scratch, 229 available",
+                                         "10 x 5: 253 vgprs + 2 scratch, 229 available"]),
+    (_T5x13, "modtile", _DU256, (5, 8), ["5 x 13: 308 vgprs + 2 scratch, 229 available", "5 x 12: 285 vgprs + 2 scratch, 229 available",
+                                         "5 x 10: 253 vgprs + 2 scratch, 229 available"]),
+    (_T13x5, "modtile,perm", _DU256, (8, 5), ["13 x 5: 308 vgprs + 2 scratch, 231 available", "12 x 5: 285 vgprs + 2 scratch, 231 available",
+                                              "10 x 5: 253 vgprs + 2 scratch, 231 available"]),
+    (_T5x13, "modtile,perm", _DU256, (5, 8), ["5 x 13: 308 vgprs + 2 scratch, 231 available", "5 x 12: 286 vgprs + 2 scratch, 231 available",
+                                              "5 x 10: 254 vgprs + 2 scratch, 231 available"]),
+    (_T13x5, "perm,modtile", _DU256, (8, 5), ["13 x 5: 308 vgprs + 2 scratch, 231 available", "12 x 5: 286 vgprs + 2 scratch, 231 available",
+                                              "10 x 5: 254 vgprs + 2 scratch, 231 available"]),
+    (_T5x13, "perm,modtile", _DU256, (5, 8), ["5 x 13: 308 vgprs + 2 scratch, 231 available", "5 x 12: 285 vgprs + 2 scratch, 231 available",
+                                              "5 x 10: 253 vgprs + 2 scratch, 231 available"]),
+    (_T13x5, "perm", _DU256, (8, 5), ["13 x 5: 308 vgprs + 2 scratch, 233 available", "12 x 5: 286 vgprs + 2 scratch, 233 available",
+                                      "10 x 5: 254 vgprs + 2 scratch, 233 available"]),
     # ordinary cases: per-tile reads, an even kernel, a dimension in one piece, the dual-period forced split
     (_T13x5, None, _DU256, (7, 5), ["13 x 5: 324 vgprs, 231 available"]),
     ([16, 16, 128, 1, 1, 8, 8, 2, 2], None, _DU256, (8, 4), ["8 x 8: 272 vgprs, 239 available"]),
-    (_ODD_M7_2W, "modtile", _DU256, (7, 4), ["7 x 8: 262 vgprs, 236 available"]),
-    (_ODD_M13, "modtile", _DU256, (8, 4), ["13 x 4: 302 vgprs, 237 available", "12 x 4: 273 vgprs, 237 available",
-                                           "10 x 4: 241 vgprs, 237 available"]),
+    (_ODD_M7_2W, "modtile", _DU256, (7, 4), ["7 x 8: 256 vgprs, 236 available"]),
+    (_ODD_M13, "modtile", _DU256, (8, 4), ["13 x 4: 290 vgprs + 2 scratch, 237 available", "12 x 4: 268 vgprs + 2 scratch, 237 available",
+                               "10 x 4: 236 vgprs + 2 scratch, 237 available"]),
     (_ODD_M5_2W, "modtile", {}, (3, 2), []),
     (_ODD_M9_2W, "modtile", {}, (5, 4), []),
 ])
@@ -1355,6 +1371,7 @@ def test_a_candidate_that_does_not_converge_is_recorded(_gp_gfx950, gfx950_iim, 
             raise SK.ScheduleNotConverged("made not to converge")
         return real(self, *args, **kwargs)
     monkeypatch.setattr(SK.LogicalScheduler, "build", build)
+    _only_piece_lists_fit(monkeypatch)
     with pytest.raises(SSE.OddScaleSchemeError, match=r"tried .*\[6, 7\] x 5: made not to converge"):
         _partition_of(monkeypatch, gfx950_iim, assembler, _T13x5, "modtile", **_DU256)
 
@@ -1376,3 +1393,58 @@ def test_unsupported_marks_of_an_abandoned_register_assignment_are_dropped():
     sched._assign_vgpr_tiles_free_list()
     assert calls == [False, True]
     assert sched.scalePermUnsupported == {"SB"}
+
+
+# ---------------------------------------------------------------------------
+# Scale registers of a group-read dimension: one per tile pair
+# ---------------------------------------------------------------------------
+def _scale_register_peaks(monkeypatch, gfx950_iim, assembler, mi, mode, **over):
+    """{tensor: number of scale register tiles the main loop's schedule allocates}."""
+    import tensilelite.Components.Subtile.LogicalScheduler as LS
+    seen = []
+    real = LS.LogicalScheduler.allocVgprTiles
+    def alloc(self, *args, **kwargs):
+        seen.append({t: self.tile_peaks.get(t, 0) for t in ("SA", "SB")})
+        return real(self, *args, **kwargs)
+    with monkeypatch.context() as m:
+        m.setattr(LS.LogicalScheduler, "allocVgprTiles", alloc)
+        src = _emit_with(m, gfx950_iim, assembler, mi, mode, None, **over)
+    assert len(seen) == 1
+    return seen[0], src
+
+
+@pytest.mark.parametrize("mi,mode,over,peaks", [
+    (_ODD_M5_2W, "perm", {}, {"SA": 3, "SB": 2}),           # 5 tiles: three pair dwords; the even N side: two
+    (_ODD_M5_2W, "modtile", {}, {"SA": 3, "SB": 2}),        # two pair dwords and the mod tile
+    (_BOTH_ODD_2W, "modtile", {}, {"SA": 3, "SB": 3}),
+    (_ODD_M9_2W, "perm", {}, {"SA": 5, "SB": 4}),           # two partitions, one read event: one set
+    (_ODD_M5_2W, None, {}, {"SA": 5, "SB": 2}),             # per-tile reads: one register per tile
+])
+def test_group_read_dimension_has_one_scale_register_per_pair(_gp_gfx950, gfx950_iim, assembler, monkeypatch, mi, mode, over, peaks):
+    got, src = _scale_register_peaks(monkeypatch, gfx950_iim, assembler, mi, mode, **over)
+    assert got == peaks
+    if mode is not None:
+        # every register the reads fill is an MFMA operand: none is idle
+        body = _regions(src)["MAINLOOP_C0"]
+        filled = set(re.findall(r"ds_read_b32 (v\d+), v\d+ offset:\d+\s*// scaleMXSA\[", body))
+        used = {m.group(1) for m in _MFMA.finditer(body)}
+        assert len(filled) == peaks["SA"] and filled <= used
+
+
+def test_piece_end_keeps_a_register_for_the_group_behind_it(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    """ "perm" on a dimension read in pieces: the odd tile that ends the first piece has its own register (LogicalScheduler._reg_tile)."""
+    import tensilelite.Components.Subtile.LogicalScheduler as LS
+    seen = []
+    real = LS.LogicalScheduler.allocVgprTiles
+    def alloc(self, *args, **kwargs):
+        seen.append((self.config.partitionSizeM, sorted(self._scale_piece_end_tiles("SA")),
+                     sorted({self._reg_tile("SA", t) for t in range(self.config.numMFMATilesM)})))
+        return real(self, *args, **kwargs)
+    monkeypatch.setattr(LS.LogicalScheduler, "allocVgprTiles", alloc)
+    src = _emit_with(monkeypatch, gfx950_iim, assembler, [16, 16, 128, 1, 1, 11, 4, 1, 2], "perm", None, **_DU256)
+    (cut, ends, keys), = seen
+    assert cut == 10 and ends == [9] and keys == [0, 2, 4, 6, 8, 9, 10]
+    body = _regions(src)["MAINLOOP_C0"]
+    events = _piece_events(body, "MXSA")
+    behind = [b for _, b in events if b is not None]
+    assert behind and all(b not in regs for regs, b in events if b is not None)
