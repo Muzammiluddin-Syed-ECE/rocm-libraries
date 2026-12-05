@@ -826,16 +826,9 @@ class TileInfo:
       numLR = 2 if (self.perTileScale and int(self.localMMATileGrid[0]) > 1) else 1
       if self.scaleMode in GROUP_READ_SCALE_MODES:
         # Aligned pair reads through one address register (+ its LDS swap) and a
-        # persistent byte selector for the v_perm fix-up.  Off the dual-period
-        # path one more register is held until the loop schedule is chosen
-        # (releaseScaleSpareVgpr).  Nothing reads it; it is what keeps the
-        # register numbering of these kernels as verified.  Dropping it is a
-        # separate change that moves their registers.
+        # persistent byte selector for the v_perm fix-up.
         numLR = 2 if self.scaleMode == "modtile" else 1   # modtile: pair part, mod tile
         self._scalePermSelVgpr = writer.vgprPool.checkOut(1, tag="allocOffsetRegisters_scalePermSel")
-        self._scaleModeSpareVgpr = None
-        if not kernel.get("_DualPeriodMXFP8"):
-          self._scaleModeSpareVgpr = writer.vgprPool.checkOut(1, tag="allocOffsetRegisters_scaleModeSpare")
       self._sharedVgprLROffset = [writer.vgprPool.checkOut(1, tag="allocOffsetRegisters_sharedVgprLROffset") for _ in range(numLR)]
       self._sharedVgprLROffsetSwap = [writer.vgprPool.checkOut(1, tag="allocOffsetRegisters_sharedVgprLROffsetSwap") for _ in range(numLR)]
 
@@ -884,18 +877,10 @@ class TileInfo:
         writer.vgprPool.checkIn(v)
       if hasattr(self, attr):
         setattr(self, attr, [])
-    for attr in ('_scalePermSelVgpr', '_scaleModeSpareVgpr'):
-      v = getattr(self, attr, None)
-      if v is not None:
-        writer.vgprPool.checkIn(v)
-        setattr(self, attr, None)
-
-  def releaseScaleSpareVgpr(self, writer):
-    """Return the register a group-read scale dimension holds until the loop schedule is chosen."""
-    v = getattr(self, '_scaleModeSpareVgpr', None)
+    v = getattr(self, '_scalePermSelVgpr', None)
     if v is not None:
       writer.vgprPool.checkIn(v)
-      self._scaleModeSpareVgpr = None
+      self._scalePermSelVgpr = None
 
   # --- Emit dispatchers ---
   # For ABTilePair: route through self.gr / self.lr (mutable runtime tiles).
@@ -1702,7 +1687,6 @@ def mainLoop(writer, kernel):
       # the ownership is realised in the global-read rows by one path only
       assert dim in writer.states.modTileGlobalReadDims, \
           "%s: \"modtile\" on dimension %d, but its global read does not follow the ownership" % (writer.states.kernelName, dim)
-    ti.releaseScaleSpareVgpr(writer)
   scheduler.allocVgprTiles(writer, tiA, tiB,
                            scaleTileInfoA=scaleTiA, scaleTileInfoB=scaleTiB)
   dtileInfo = writer.states.d.tileInfo
