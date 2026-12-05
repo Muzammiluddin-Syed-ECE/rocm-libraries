@@ -1342,7 +1342,8 @@ _T5x13 = [16, 16, 128, 1, 1, 5, 13, 2, 2]     # MT160x416
     (_T5x13, _DU256, (5, 8), ["5 x 13: 308 vgprs + 2 for the tail's iteration count, 229 available", "5 x 12: 285 vgprs + 2 for the tail's iteration count, 229 available",
                               "5 x 10: 253 vgprs + 2 for the tail's iteration count, 229 available"]),
     # ordinary cases: an even kernel, a dimension in one piece, "perm" in pieces, the dual-period forced split
-    ([16, 16, 128, 1, 1, 8, 8, 2, 2], _DU256, (8, 4), ["8 x 8: 272 vgprs + 2 for the tail's iteration count, 239 available"]),
+    # (an even kernel is searched on its tiles alone: the tail's scratch is not part of its budget)
+    ([16, 16, 128, 1, 1, 8, 8, 2, 2], _DU256, (8, 4), ["8 x 8: 272 vgprs, 239 available"]),
     (_ODD_M7_2W, _DU256, (7, 4), ["7 x 8: 256 vgprs + 2 for the tail's iteration count, 236 available"]),
     # without GlobalSplitU the tail's iteration count takes no vgpr, and 10 + 3 fits
     (_ODD_M13, dict(_DU256, StreamK=3, GlobalSplitU=0), (10, 4), ["13 x 4: 290 vgprs, 237 available", "12 x 4: 268 vgprs, 237 available"]),
@@ -1356,6 +1357,33 @@ def test_chosen_partition_is_recorded(_gp_gfx950, gfx950_iim, assembler, monkeyp
     chosen, skipped = _partition_of(monkeypatch, gfx950_iim, assembler, mi, **over)
     assert chosen == partition
     assert list(skipped) == passedOver
+
+
+def test_tail_scratch_is_in_the_budget_of_odd_scale_dimensions_only(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    """The search adds the tail's scratch for a kernel with an odd scale dimension, and never for an even one."""
+    import tensilelite.KernelWriterAssembly as KWA
+    import tensilelite.Components.Subtile.LogicalScheduler as LS
+    asked = []
+    real = KWA.KernelWriterAssembly.tailLoopNumIterVgprs
+    def count(self, kernel):
+        asked.append(real(self, kernel))
+        # what the count is made of: nothing without a tail loop, LocalSplitU's three or the GSU component's, whichever is larger
+        gsu = asked[-1]
+        assert real(self, {"NoTailLoop": True, "LocalSplitU": 2}) == 0
+        assert real(self, {"NoTailLoop": False, "LocalSplitU": 1}) == gsu
+        assert real(self, {"NoTailLoop": False, "LocalSplitU": 2}) == max(3, gsu)
+        return asked[-1]
+    monkeypatch.setattr(KWA.KernelWriterAssembly, "tailLoopNumIterVgprs", count)
+    def stop(self, writer, *args, **kwargs):
+        raise _PartitionChosen()
+    monkeypatch.setattr(LS.LogicalScheduler, "allocVgprTiles", stop)
+    for mi, over, scratch in (([16, 16, 128, 1, 1, 8, 8, 2, 2], _DU256, []), ([16, 16, 128, 1, 1, 4, 4, 2, 2], {}, []),
+                              (_ODD_M13, _DU256, [2]), (_ODD_M13, dict(_DU256, StreamK=3, GlobalSplitU=0), [0]),
+                              (_ODD_M7_2W, _DU256, [2]), (_ODD_M5_2W, {}, [2])):
+        del asked[:]
+        with pytest.raises(_PartitionChosen):
+            _emit(gfx950_iim, assembler, mi, **over)
+        assert asked == scratch, (mi, over)
 
 
 # The partition of every DepthU 256 kernel with an odd dimension whose main loop

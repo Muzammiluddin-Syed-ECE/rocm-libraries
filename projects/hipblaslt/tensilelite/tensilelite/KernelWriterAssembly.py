@@ -9418,6 +9418,19 @@ class KernelWriterAssembly(KernelWriter):
 
       return module
 
+  def tailLoopNumIterVgprs(self, kernel) -> int:
+    """vgprs calculateLoopNumIter takes for the tail loop's iteration count, on top of what the kernel holds at that point.
+
+    LocalSplitU's wave offset checks out an aligned pair and one more and
+    returns them before the GSU component takes its own scratch
+    (GSU.tailLoopNumIterVgprs), so the peak is the larger of the two; nothing
+    when the kernel has no tail loop.
+    """
+    if kernel["NoTailLoop"]:
+      return 0
+    localSplitU = 3 if kernel["LocalSplitU"] > 1 else 0
+    return max(localSplitU, Component.GSU.find(self).tailLoopNumIterVgprs(self, kernel))
+
   def calculateLoopNumIter(self, kernel, tPA, tPB, loopIdx, tailloopInNll=False, NLLindex=0):
     module = Module("calculateLoopNumIter")
 

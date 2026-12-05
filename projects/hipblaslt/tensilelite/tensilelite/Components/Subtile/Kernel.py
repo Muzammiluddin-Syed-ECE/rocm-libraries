@@ -1646,15 +1646,15 @@ def mainLoop(writer, kernel):
     scheduler.build()
     return scheduler
 
-  # What a partition has to fit: the loop's tiles, and what the kernel takes
-  # on top of them while the loop still holds them.  That is the scratch of
-  # the tail's iteration count (calculateLoopNumIter for the tail, emitted
-  # below when the kernel has a tail loop), which the GSU component declares:
-  # none without GlobalSplitU (the Stream-K kernels), the divide's pair with
-  # it.  A partition that fits the tiles exactly would otherwise overflow the
-  # kernel there.  (The LocalSplitU wave offset of the same computation is
-  # not counted.)
-  tailScratch = 0 if kernel["NoTailLoop"] else Component.GSU.find(writer).tailLoopNumIterVgprs(writer, kernel)
+  # What a partition has to fit: the loop's tiles and, for a kernel with an
+  # odd scale dimension, what the kernel takes on top of them while the loop
+  # still holds them: the scratch of the tail's iteration count
+  # (KernelWriterAssembly.tailLoopNumIterVgprs; emitted below when the kernel
+  # has a tail loop).  A partition that fits the tiles exactly would overflow
+  # the kernel there.  Kernels without an odd scale dimension are searched as
+  # they were before these schemes, on the tiles alone: no even-tile kernel
+  # takes another partition because of this term.
+  tailScratch = writer.tailLoopNumIterVgprs(kernel) if groupReadTensors else 0
 
   def fitsBudget(scheduler):
     return vgprUsed + scheduler.getNumVgpr(tiA, tiB, scaleTiA, scaleTiB) + tailScratch <= vgprBudget
