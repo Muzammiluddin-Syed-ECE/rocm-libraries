@@ -81,7 +81,7 @@ from .Components.LraTileAssignment import mx2dFreeOffset
 from .Components.GL2Prefetch import GL2PrefetchLoad
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.GlobalWriteBatch import GlobalWriteBatchWriter, emitFusedA2AGate
-from .Components.Subtile.SubtileScaleEmit import isModSlot, modTileDim, modTileDistance, OddScaleResourceError
+from .Components.Subtile.SubtileScaleEmit import isModSlot, modTileDim, modTileDistance, OddScaleResourceError, OddScaleSchemeError
 from .Components.Signature import FUSED_A2A_A2AGEMM_DONE_OFFSET, FUSED_A2A_A2AGEMM_FLAG_OFFSET, \
     FUSED_A2A_CURSOR_BYTES, FUSED_A2A_DRAIN_SEND, FUSED_A2A_LINE_BYTES, FUSED_A2A_MAX_RANKS, \
     PEER_GROUP_BYTES, fusedA2AKernArgLayout
@@ -1316,7 +1316,7 @@ class KernelWriterAssembly(KernelWriter):
       "LocalWriteBaseAddrA", "LocalWriteBaseAddrB",
       "LocalWriteBaseAddrMXSA", "LocalWriteBaseAddrMXSB",
       "SwapA", "SwapB", "SwapMXSA", "SwapMXSB",
-      "ScaleByteOffMXSA", "ScaleByteOffMXSB",
+      "ScaleStartParityMXSA", "ScaleStartParityMXSB",
     ]
     for name in sgprsToUndefine:
       if name in self.sgprs:
@@ -6016,7 +6016,7 @@ class KernelWriterAssembly(KernelWriter):
                   module.add(scalarMultiplyBpe("Srd%s+2"%tc, stmp+0, float(tP["bpeGR"]), comment="buffer_load limit for %s (tile-boundary, avoids 32-bit overflow)"%tc))
           module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(tileStart), sgpr(tileStart+1), sgpr(tileStart+0), \
                     strideF, comment="tlu=0, scaled tile-offset by stride"))
-          if isMxSwizzledScaleLayout and ("ScaleByteOff%s"%tc) in self.sgprs:
+          if isMxSwizzledScaleLayout and ("ScaleStartParity%s"%tc) in self.sgprs:
             # Macrotile of an odd number of 16-row MMA tiles (16, 48, 80, ...):
             # workgroup WG starts at MMA tile WG*odd, i.e. in the second half
             # of a 32-row swizzle group when WG is odd.  The global read stays
@@ -6024,7 +6024,7 @@ class KernelWriterAssembly(KernelWriter):
             # an even tile's; the parity is recorded here and applied on the
             # LDS side (lraTileAssignmentScaleSwizzled), which builds the byte
             # selector of the scale fix-up from it.
-            module.add(SAndB32(dst=sgpr("ScaleByteOff%s"%tc), src0=sgpr(tP["wg"]), src1=1,
+            module.add(SAndB32(dst=sgpr("ScaleStartParity%s"%tc), src0=sgpr(tP["wg"]), src1=1,
                                comment="%s: workgroup starts in the 2nd half of a swizzle group? (LR parity)"%tc))
           if isPreShuffledAB:
             module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(tileStart), sgpr(tileStart+1), sgpr(tileStart+0), \
@@ -20366,7 +20366,8 @@ class KernelWriterAssembly(KernelWriter):
     modulo are powers of two (modulo None: no reduction).  With src, an sgpr
     that already holds the wave id, Serial is not read again.
     """
-    assert divide & (divide - 1) == 0 and (modulo is None or modulo & (modulo - 1) == 0), (divide, modulo)
+    if divide & (divide - 1) or (modulo is not None and modulo & (modulo - 1)):
+      raise ValueError("%s: emitWaveIndex: divide %r and modulo %r have to be powers of two" % (self.states.kernelName, divide, modulo))
     divShift = divide.bit_length() - 1
     if src is None:
       shift = int(kernel["WavefrontSize"]).bit_length() - 1 + divShift
@@ -22829,7 +22830,8 @@ class KernelWriterAssembly(KernelWriter):
     (StoreState), so the hold has to be in the pool by then: an arm that
     cannot spare it fails here, by name, not as a batch that overflows later.
     """
-    assert not self.states.modTileDist, "store arms do not nest"
+    if self.states.modTileDist:
+      raise OddScaleSchemeError("%s: a store arm takes the mod-tile distance while another holds it (store arms do not nest)" % self.states.kernelName)
     for dim in (0, 1):
       if modTileDim(self, dim) is None:
         continue
@@ -22860,7 +22862,8 @@ class KernelWriterAssembly(KernelWriter):
   def modTileDistSgpr(self, kernel, dim):
     """The sgpr holding this wave's mod tile distance along dim, in rows (dim 0) / columns (dim 1), in the current store arm."""
     held = self.states.modTileDist.get(dim)
-    assert held is not None, "%s: mod-tile distance of dimension %u used outside a store arm" % (self.states.kernelName, dim)
+    if held is None:
+      raise OddScaleSchemeError("%s: mod-tile distance of dimension %u used outside a store arm" % (self.states.kernelName, dim))
     sDist, entry, emitted = held
     if not emitted:
       numWaves, waveTiles = modTileDim(self, dim)
@@ -22879,7 +22882,8 @@ class KernelWriterAssembly(KernelWriter):
 
   def modTileDistScaled(self, module, kernel, dim, unit, tmpS):
     """The mod tile distance times a positive integer `unit`: the held sgpr itself for unit 1, else tmpS."""
-    assert unit == int(unit) and unit >= 1, "mod-tile distance scaled by %r" % (unit,)
+    if unit != int(unit) or unit < 1:
+      raise OddScaleSchemeError("%s: mod-tile distance scaled by %r, not by a positive integer" % (self.states.kernelName, unit))
     sDist = self.modTileDistSgpr(kernel, dim)
     if unit == 1:
       return sDist

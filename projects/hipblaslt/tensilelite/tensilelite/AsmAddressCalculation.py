@@ -110,22 +110,6 @@ class AddrCalculation:
                 module.add(VAddI32(dst=destV, src0=src0, src1=sgpr(tmpS01), comment=comment))
         return module
 
-    def _modTileWaveDistance(self, module, kernel, dim, unit):
-        """Per-wave distance of a "modtile" wave's mod tile from "pair-part base + slot offset", in an sgpr.
-
-        (W-1)*(n-1) - w*(n-2) tiles of dimension dim (SubtileScaleEmit, modtile),
-        scaled by `unit` per row / column.  Returns (sgpr holding it, sgpr the
-        caller checks back in or None).  The distance itself is held by the
-        store arm (KernelWriterAssembly.modTileDistBegin); only the scaling is
-        emitted here.
-        """
-        kw = self.kernelWriter
-        if unit == 1:
-            return kw.modTileDistSgpr(kernel, dim), None
-        sMod = kw.sgprPool.checkOut(1, "modTileWaveDistance", preventOverflow=False)
-        kw.modTileDistScaled(module, kernel, dim, unit, sMod)
-        return sMod, sMod
-
     def _modTileStep(self, kernel, dim, rowInc=None):
         """+1 / -1 when this element steps onto / off its wave's mod tile along dim, else 0.
 
@@ -270,11 +254,10 @@ class AddrCalculation:
                 # "modtile" ownership: this slot is the wave's mod tile; the range
                 # mask and the address both derive from this coordinate.
                 modTileRequire(kw, self.coord0Vgpr == tmpVgpr, "the coord0 of the mod slot is the shared coord0 register, not a copy that can be moved onto the mod tile")
-                sMod, sModOwned = self._modTileWaveDistance(module, kernel, 0, 1)
+                # the per-wave distance in rows, held by the store arm (KernelWriterAssembly.modTileDistSgpr)
+                sMod = kw.modTileDistSgpr(kernel, 0)
                 module.add(VAddU32(dst=vgpr(self.coord0Vgpr), src0=vgpr(self.coord0Vgpr), src1=sgpr(sMod),
                                    comment="coord0 of the wave's mod tile"))
-                if sModOwned is not None:
-                    kw.sgprPool.checkIn(sModOwned)
 
             if self.newCoord1:
                 if not kernel["BufferStore"] or updateCoord1:
@@ -290,12 +273,10 @@ class AddrCalculation:
                         step = self._modTileStep(kernel, 1, self.rowInc)
                         if step:
                             # "modtile" ownership along N: coord1 onto / off the wave's mod tile
-                            sMod, sModOwned = self._modTileWaveDistance(module, kernel, 1, 1)
+                            sMod = kw.modTileDistSgpr(kernel, 1)
                             inst = VAddU32 if step > 0 else VSubU32
                             module.add(inst(dst=vgpr(kw.vgprs.coord1), src0=vgpr(kw.vgprs.coord1), src1=sgpr(sMod),
                                             comment="coord1 %s the wave's mod tile" % ("onto" if step > 0 else "off")))
-                            if sModOwned is not None:
-                                kw.sgprPool.checkIn(sModOwned)
         return module
 
     def getRowPtr(self, kw, tc):
@@ -772,15 +753,13 @@ class AddrCalculation:
                     modTileRequire(kw, len(kernel["PackedC1IndicesX"]) == 1, "the row pointers cannot step onto the mod tile along %d packed column indices" % len(kernel["PackedC1IndicesX"]))
                     strideChar = kw.states.indexChars[kernel["PackedC1IndicesX"][0]]
                     inst = VAddU32 if step > 0 else VSubU32
-                    sMod, sModOwned = self._modTileWaveDistance(module, kernel, 1, 1)
+                    sMod = kw.modTileDistSgpr(kernel, 1)
                     sTmp = kw.sgprPool.checkOut(1, "modTileRowPtr", preventOverflow=False)
                     for ptr, stride in ((kw.vgprs.cinRowPtr, "StrideC%s" % strideChar), (kw.vgprs.coutRowPtrD, "StrideD%s" % strideChar)):
                         module.add(SMulI32(dst=sgpr(sTmp), src0=sgpr(sMod), src1=sgpr(stride), comment="mod tile distance * %s" % stride))
                         module.add(inst(dst=vgpr(ptr), src0=vgpr(ptr), src1=sgpr(sTmp),
                                         comment="row pointer %s the wave's mod tile" % ("onto" if step > 0 else "off")))
                     kw.sgprPool.checkIn(sTmp)
-                    if sModOwned is not None:
-                        kw.sgprPool.checkIn(sModOwned)
 
         # Shift Pointer for MFMA:
         #   For MFMA shift pointer, correct data is stored in another thread.

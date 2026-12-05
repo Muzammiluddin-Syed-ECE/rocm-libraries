@@ -491,30 +491,31 @@ def _applyScaleWavePartitionLROffset(module, writer, kernel, ti_, waveId):
     # and in its second half when w*waveTiles is odd.  (The macrotile itself is
     # a whole number of groups because the wave count is even.)
     groupBytes = int(ti_.lrSubtileSize) * int(ti_.lrLocalSubtileGrid[1])
+    # a tile index is (swizzle group, half of the group)
+    halfMask = SCALE_SUBTILES_PER_GROUP - 1
+    groupShift = SCALE_SUBTILES_PER_GROUP.bit_length() - 1
     if ti_.scaleMode == "modtile":
       # Wave w owns the whole groups from w*(n-1)/2 on and the mod tile in
       # group W*(n-1)/2 + (w>>1), its second half when w is odd.
       numWaves = int(kernel["MIWaveGroup"][index])
       vMod = ti_.sharedVgprLROffset[1]
-      vParity = ti_._scalePermSelVgpr
-      ti_._scaleParityVgpr = vParity
-      module.add(VAndB32(dst=vgpr(vParity), src0=1, src1=vgpr(tmp), comment="scale%s: mod tile is the 2nd half of its swizzle group?"%tc))
-      module.add(VLShiftRightB32(dst=vgpr(vMod), shiftHex=hex(1), src=vgpr(tmp), comment="scale%s: wave / 2"%tc))
-      module.add(VAddU32(dst=vgpr(vMod), src0=vgpr(vMod), src1=numWaves * (waveTiles - 1) // 2, comment="scale%s: swizzle group of the mod tile"%tc))
+      # (the parity goes into the selector register, as below)
+      module.add(VAndB32(dst=vgpr(ti_._scalePermSelVgpr), src0=halfMask, src1=vgpr(tmp), comment="scale%s: mod tile is the 2nd half of its swizzle group?"%tc))
+      module.add(VLShiftRightB32(dst=vgpr(vMod), shiftHex=hex(groupShift), src=vgpr(tmp), comment="scale%s: wave / 2"%tc))
+      module.add(VAddU32(dst=vgpr(vMod), src0=vgpr(vMod), src1=numWaves * (waveTiles - 1) // SCALE_SUBTILES_PER_GROUP, comment="scale%s: swizzle group of the mod tile"%tc))
       module.add(SMovB32(dst=sgpr(tmpSgpr), src=groupBytes, comment="scale%s: LDS bytes per swizzle group"%tc))
       module.add(VMulLOU32(dst=vgpr(vMod), src0=sgpr(tmpSgpr), src1=vgpr(vMod), comment="scale%s: mod tile partition offset"%tc))
-      module.add(SMovB32(dst=sgpr(tmpSgpr), src=(waveTiles - 1) // 2 * groupBytes, comment="scale%s: LDS bytes of a wave's pair part"%tc))
+      module.add(SMovB32(dst=sgpr(tmpSgpr), src=(waveTiles - 1) // SCALE_SUBTILES_PER_GROUP * groupBytes, comment="scale%s: LDS bytes of a wave's pair part"%tc))
       module.add(VMulLOU32(dst=vgpr(ti_.sharedVgprLROffset[0]), src0=sgpr(tmpSgpr), src1=vgpr(tmp), comment="scale%s: partition offset"%tc))
       writer.vgprPool.checkIn(tmp)
       writer.sgprPool.checkIn(tmpSgpr)
       return
     # The parity goes into the selector register, which the group-read
     # setup (_scaleGroupReadSetup) turns into the selector in place.
-    ti_._scaleParityVgpr = ti_._scalePermSelVgpr
     module.add(SMovB32(dst=sgpr(tmpSgpr), src=waveTiles, comment="scale%s: MMA tiles per wave"%tc))
     module.add(VMulLOU32(dst=vgpr(tmp), src0=sgpr(tmpSgpr), src1=vgpr(tmp), comment="scale%s: wave's first tile in the macrotile"%tc))
-    module.add(VAndB32(dst=vgpr(ti_._scaleParityVgpr), src0=1, src1=vgpr(tmp), comment="scale%s: wave starts in the 2nd half of a swizzle group?"%tc))
-    module.add(VLShiftRightB32(dst=vgpr(tmp), shiftHex=hex(1), src=vgpr(tmp), comment="scale%s: wave's first swizzle group"%tc))
+    module.add(VAndB32(dst=vgpr(ti_._scalePermSelVgpr), src0=halfMask, src1=vgpr(tmp), comment="scale%s: wave starts in the 2nd half of a swizzle group?"%tc))
+    module.add(VLShiftRightB32(dst=vgpr(tmp), shiftHex=hex(groupShift), src=vgpr(tmp), comment="scale%s: wave's first swizzle group"%tc))
     module.add(SMovB32(dst=sgpr(tmpSgpr), src=groupBytes, comment="scale%s: LDS bytes per swizzle group"%tc))
     module.add(VMulLOU32(dst=vgpr(ti_.sharedVgprLROffset[0]), src0=sgpr(tmpSgpr), src1=vgpr(tmp), comment="scale%s: partition offset"%tc))
   else:
@@ -607,7 +608,7 @@ def _scaleGroupReadSetup(writer, ti_):
   p = 1 when the wave's first tile (the mod tile under "modtile") is the
   second half of a 32-row swizzle group: a runtime wave parity when the
   dimension has several waves, else the workgroup parity recorded by
-  computeLoadSrd (ScaleByteOff).
+  computeLoadSrd (ScaleStartParity).
 
   Uses no scratch register: constants go through the dimension's own swap
   register, which is written last.
@@ -615,12 +616,15 @@ def _scaleGroupReadSetup(writer, ti_):
   module = Module("scale%s: start-parity setup" % ti_.tc)
   tc_ = ti_.tc
   vSwapE = ti_._sharedVgprLROffsetSwap[0]
-  vPar = getattr(ti_, "_scaleParityVgpr", None)
-  sPar = "ScaleByteOff%s" % tc_
-  assert (vPar is not None) != (sPar in writer.sgprs), "scale%s: exactly one start-parity source expected" % tc_
+  sPar = "ScaleStartParity%s" % tc_
   vSel = ti_._scalePermSelVgpr
-  assert vPar is None or vPar == vSel
-  if vPar is None:
+  # Several waves in the dimension: _applyScaleWavePartitionLROffset has put
+  # the wave's parity into the selector register.  One wave: the workgroup's.
+  perWave = writer.states.kernel["MIWaveGroup"][0 if tc_ == "MXSA" else 1] > 1
+  if perWave == (sPar in writer.sgprs):
+    raise OddScaleSchemeError("%s: scale%s: exactly one start-parity source expected (%s)"
+                              % (writer.states.kernelName, tc_, "per wave and per workgroup" if perWave else "none"))
+  if not perWave:
     module.add(VMovB32(dst=vgpr(vSel), src=sgpr(sPar), comment="scale%s: p (workgroup starts mid-group)" % tc_))
   # Reads stay at the aligned group base for both parities; only the byte
   # selector of the fix-up depends on p ("modtile": of the mod tile's one).
@@ -628,7 +632,6 @@ def _scaleGroupReadSetup(writer, ti_):
   module.add(VMulLOU32(dst=vgpr(vSel), src0=vgpr(vSwapE), src1=vgpr(vSel), comment="scale%s: p * delta" % tc_))
   module.add(VMovB32(dst=vgpr(vSwapE), src=hex(SCALE_PERM_SEL_IDENTITY), comment="scale%s: identity byte selector" % tc_))
   module.add(VAddU32(dst=vgpr(vSel), src0=vgpr(vSel), src1=vgpr(vSwapE), comment="scale%s: v_perm selector" % tc_))
-  ti_._scaleParityVgpr = None
   for i in range(len(ti_.sharedVgprLROffset)):
     vgprId     = ti_.sharedVgprLROffset[i]
     vgprSwapId = ti_.sharedVgprLROffsetSwap[i]

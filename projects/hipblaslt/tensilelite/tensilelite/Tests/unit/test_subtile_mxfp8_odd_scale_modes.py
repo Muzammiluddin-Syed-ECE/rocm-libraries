@@ -387,7 +387,7 @@ def test_perm_structure_dual_period(_gp_gfx950, gfx950_iim, assembler):
     assert counts["TAILLOOP"] == 1
     assert sum(counts.values()) >= 4      # main loop, two exit paths, tail
     # selector: the workgroup's parity (one wave in M), identity + p * delta, in a vgpr
-    assert re.search(r"v_mov_b32 v\d+, s\[sgprScaleByteOffMXSA\]", src)
+    assert re.search(r"v_mov_b32 v\d+, s\[sgprScaleStartParityMXSA\]", src)
     assert re.search(r"v_mov_b32 v\d+, 0x3010301\s", src) and re.search(r"v_mov_b32 v\d+, 0x3020100\s", src)
     sels = {f[4] for f in _fixups(src, "MXSA")}
     assert len(sels) == 1
@@ -429,7 +429,7 @@ def test_perm_fixup_precedes_the_first_use_and_operands_follow_the_even_rule(_gp
 
 def test_perm_structure_single_wave_uses_the_workgroup_parity(_gp_gfx950, gfx950_iim, assembler):
     src = _emit(gfx950_iim, assembler, _ODD_M5_1W)
-    assert re.search(r"v_mov_b32 v\d+, s\[sgprScaleByteOffMXSA\]", src)
+    assert re.search(r"v_mov_b32 v\d+, s\[sgprScaleStartParityMXSA\]", src)
     for name, text in _regions(src).items():
         _check_region(text, "MXSA", 5)
     assert _fixups(src, "MXSA")
@@ -597,7 +597,7 @@ def test_perm_is_an_error_when_the_schedule_cannot_serve_it(_gp_gfx950, gfx950_i
     real = LS.LogicalScheduler._attach_scale_fix_ops
     def refuse(self):
         real(self)
-        self.scalePermUnsupported.update(self.config.scaleGroupReadTensors)
+        self.scaleSchemeUnserved.update(self.config.scaleGroupReadTensors)
     monkeypatch.setattr(LS.LogicalScheduler, "_attach_scale_fix_ops", refuse)
     with pytest.raises(SSE.OddScaleSchemeError) as err:
         _emit(gfx950_iim, assembler, _ODD_M13, **_DU256)
@@ -619,8 +619,8 @@ def test_one_tile_perm_dual_period(_gp_gfx950, gfx950_iim, assembler):
     for mi, workgroupParity in ((_SKINNY_M, True), (_SKINNY_MWG, False)):
         src = _emit(gfx950_iim, assembler, mi)
         # the parity is the workgroup's (an sgpr) with one wave in M, the wave's with several
-        assert bool(re.search(r"v_mov_b32 v\d+, s\[sgprScaleByteOffMXSA\]", src)) == workgroupParity
-        assert ("sgprScaleByteOffMXSA" in src) == workgroupParity
+        assert bool(re.search(r"v_mov_b32 v\d+, s\[sgprScaleStartParityMXSA\]", src)) == workgroupParity
+        assert ("sgprScaleStartParityMXSA" in src) == workgroupParity
         regions = _regions(src)
         counts = {name: _check_region(text, "MXSA", 1)[0] for name, text in regions.items()}
         assert counts["MAINLOOP_C0"] == 1 and counts["MAINLOOP_C1"] == 0 and counts["TAILLOOP"] == 1, counts
@@ -838,7 +838,7 @@ def test_modtile_is_an_error_when_the_schedule_cannot_serve_it(_gp_gfx950, gfx95
     real = LS.LogicalScheduler._attach_scale_fix_ops
     def refuse(self):
         real(self)
-        self.scalePermUnsupported.update(self.config.scaleModTensors)
+        self.scaleSchemeUnserved.update(self.config.scaleModTensors)
     bodies = []
     realBody = KWA.KernelWriterAssembly.kernelBodySubtile
     def countBody(self, *args, **kwargs):
@@ -1071,37 +1071,11 @@ def test_modtile_single_period(_gp_gfx950, gfx950_iim, assembler):
     assert len(sc.fixes(body)) == len([r for r in sc.reads(body) if r[3] is None]) >= 1
 
 
-def _only_piece_lists_fit(m):
-    """Make every partition given as sizes exceed the register budget, so the search reaches the piece lists."""
+def test_partition_candidate_that_does_not_converge(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    """The scheduler says "no schedule for this candidate" with its own exception, and the search does not go on to the next candidate."""
     import tensilelite.Components.Subtile.LogicalScheduler as LS
-    real = LS.LogicalScheduler.getNumVgpr
-    def need(self, *args, **kwargs):
-        cfg = self.config
-        if isinstance(cfg.partitionSizeM, list) or isinstance(cfg.partitionSizeN, list):
-            return real(self, *args, **kwargs)
-        return 10 ** 6
-    m.setattr(LS.LogicalScheduler, "getNumVgpr", need)
-
-
-def test_partition_candidate_that_does_not_converge(_gp_gfx950, gfx950_iim, assembler, monkeypatch, capsys):
-    """The scheduler says "no schedule for this candidate" with its own exception; only a piece list may be skipped for it."""
-    import tensilelite.Components.Subtile.LogicalScheduler as LS
-    assert not issubclass(LS.ScheduleNotConverged, AssertionError)
-    mi = [16, 16, 128, 1, 1, 13, 5, 2, 2]      # the piece list 6 + 7 is its last candidate
-    real = LS.LogicalScheduler._assign_vgpr_tiles_free_list_pass
-    def lists_fail(self, pad_short_partitions):
-        cfg = self.config
-        if isinstance(cfg.partitionSizeM, list) or isinstance(cfg.partitionSizeN, list):
-            return False
-        return real(self, pad_short_partitions)
-    with monkeypatch.context() as m:
-        _only_piece_lists_fit(m)
-        m.setattr(LS.LogicalScheduler, "_assign_vgpr_tiles_free_list_pass", lists_fail)
-        capsys.readouterr()
-        assert _dropped(gfx950_iim, assembler, mi, **_DU256) == (-2, "")
-    msg = capsys.readouterr().out
-    assert "[6, 7] x 5: assign_vgpr_tiles did not converge" in msg and "13 x 5: " in msg and "vgprs" in msg
-    # a size (not a piece list) that does not converge is not skipped
+    assert not issubclass(LS.ScheduleNotConverged, (AssertionError, RuntimeError))
+    mi = [16, 16, 128, 1, 1, 13, 5, 2, 2]
     with monkeypatch.context() as m:
         m.setattr(LS.LogicalScheduler, "_assign_vgpr_tiles_free_list_pass", lambda self, pad_short_partitions: False)
         with pytest.raises(LS.ScheduleNotConverged):
@@ -1115,18 +1089,27 @@ def test_partition_candidate_that_does_not_converge(_gp_gfx950, gfx950_iim, asse
             _emit(gfx950_iim, assembler, mi, **_DU256)
 
 
+def test_partition_candidates_are_sizes(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    """Every candidate of the search is a pair of sizes: the whole dimension, then cuts in two with the larger piece first."""
+    import tensilelite.Components.Subtile.Kernel as SK
+    tried = []
+    real = SK.LogicalScheduler.getNumVgpr
+    def need(self, *args, **kwargs):
+        tried.append((self.config.partitionSizeM, self.config.partitionSizeN))
+        return 10 ** 6
+    monkeypatch.setattr(SK.LogicalScheduler, "getNumVgpr", need)
+    assert _dropped(gfx950_iim, assembler, [16, 16, 128, 1, 1, 13, 5, 2, 2], **_DU256) == (-2, "")
+    assert [t for i, t in enumerate(tried) if t not in tried[:i]] == [(13, 5), (12, 5), (10, 5), (8, 5)]
+
+
 @pytest.mark.parametrize("mi,tc", [([16, 16, 128, 1, 1, 13, 5, 2, 2], "MXSA"), ([16, 16, 128, 1, 1, 5, 13, 2, 2], "MXSB")])
-@pytest.mark.parametrize("pieceList", [False, True])
-def test_modtile_single_period_cut_below_half(_gp_gfx950, gfx950_iim, assembler, monkeypatch, mi, tc, pieceList):
-    """13 tiles next to 5 (65 per wave) are cut at 8 + 5; where no cut with the larger piece first fits the registers, at 6 + 7."""
-    with monkeypatch.context() as m:
-        if pieceList:
-            _only_piece_lists_fit(m)
-        src = _emit(gfx950_iim, assembler, mi, **_DU256)
+def test_modtile_single_period_cut_below_half(_gp_gfx950, gfx950_iim, assembler, mi, tc):
+    """13 tiles next to 5 (65 per wave) are cut at 8 + 5."""
+    src = _emit(gfx950_iim, assembler, mi, **_DU256)
     assert not _fixups(src, "MXSA") and not _fixups(src, "MXSB")
     assert _mod_fixups(src, "MXSA") and _mod_fixups(src, "MXSB")
     body = _regions(src)["MAINLOOP_C0"]
-    # two read events, whatever the cut (8 + 5 or 6 + 7): six pair dwords and the mod tile in all
+    # two read events: six pair dwords and the mod tile in all
     sc, _ = _scale_path(src, tc)
     reads = sc.reads(body)
     assert sorted(i for _, _, _, i in reads if i is not None) == [0, 1, 2, 3, 4, 5] and len(reads) == 7
@@ -1252,7 +1235,7 @@ def test_modtile_distance_is_not_available_outside_a_store_arm(_gp_gfx950, gfx95
     """There is no recompute-at-each-use form to fall into."""
     import tensilelite.KernelWriterAssembly as KWA
     monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistHold", lambda self: None)
-    with pytest.raises(AssertionError, match="mod-tile distance of dimension 0 used outside a store arm"):
+    with pytest.raises(SSE.OddScaleSchemeError, match="mod-tile distance of dimension 0 used outside a store arm"):
         _emit(gfx950_iim, assembler, _ODD_M5_2W)
 
 
@@ -1274,10 +1257,7 @@ def test_perm_kernel_holds_no_mod_tile_distance(_gp_gfx950, gfx950_iim, assemble
     ([16, 16, 128, 1, 1, 2, 15, 2, 1], _DU256, "MXSB"),   # 15 tiles on one wave: 8 groups
 ])
 def test_odd_scale_region_ends_at_the_lds_allocation(_gp_gfx950, gfx950_iim, assembler, monkeypatch, mi, over, tc):
-    """The aligned group reads end inside the scale region, so the LDS allocation ends with the last region.
-
-    (The per-tile read of PR #16692 read one byte late and kept a dword behind a region its groups fill.)
-    """
+    """The aligned group reads end inside the scale region, so the LDS allocation ends with the last region."""
     import tensilelite.Components.Subtile.SubtileLdsLayout as SL
     import tensilelite.KernelWriter as KW
     seen = []
@@ -1547,38 +1527,23 @@ def test_partition_cut_is_pinned(_gp_gfx950, gfx950_iim, assembler, monkeypatch,
     assert passedOver, "a kernel scheduled in one piece does not belong in the table"
 
 
-def test_a_candidate_that_does_not_converge_is_recorded(_gp_gfx950, gfx950_iim, assembler, monkeypatch, capsys):
-    """A piece-list candidate whose register assignment does not repeat is skipped, and says so."""
-    import tensilelite.Components.Subtile.Kernel as SK
-    real = SK.LogicalScheduler.build
-    def build(self, *args, **kwargs):
-        if isinstance(self.config.partitionSizeM, list):
-            raise SK.ScheduleNotConverged("made not to converge")
-        return real(self, *args, **kwargs)
-    monkeypatch.setattr(SK.LogicalScheduler, "build", build)
-    _only_piece_lists_fit(monkeypatch)
-    capsys.readouterr()
-    assert _dropped(gfx950_iim, assembler, _T13x5, **_DU256) == (-2, "")
-    assert re.search(r"tried .*\[6, 7\] x 5: made not to converge", capsys.readouterr().out)
-
-
 def test_unsupported_marks_of_an_abandoned_register_assignment_are_dropped():
     """The free-list assignment is tried twice; a mark made by the abandoned first attempt does not survive it."""
     import tensilelite.Components.Subtile.LogicalScheduler as LS
     sched = LS.LogicalScheduler.__new__(LS.LogicalScheduler)
     sched._partitions = []
-    sched.scalePermUnsupported = {"SB"}
+    sched.scaleSchemeUnserved = {"SB"}
     calls = []
     def attempt(pad_short_partitions):
         calls.append(pad_short_partitions)
         if not pad_short_partitions:
-            sched.scalePermUnsupported.add("SA")     # what the attempt that does not converge leaves behind
+            sched.scaleSchemeUnserved.add("SA")     # what the attempt that does not converge leaves behind
             return False
         return True
     sched._assign_vgpr_tiles_free_list_pass = attempt
     sched._assign_vgpr_tiles_free_list()
     assert calls == [False, True]
-    assert sched.scalePermUnsupported == {"SB"}
+    assert sched.scaleSchemeUnserved == {"SB"}
 
 
 # ---------------------------------------------------------------------------
@@ -1887,3 +1852,99 @@ def test_a_schedule_that_cannot_serve_the_scheme_is_not_a_register_limit():
     assert issubclass(SSE.OddScaleResourceError, RuntimeError)
     assert not issubclass(SSE.OddScaleSchemeError, RuntimeError)
     assert not issubclass(SSE.OddScaleResourceError, SSE.OddScaleSchemeError)
+
+
+# ---------------------------------------------------------------------------
+# The emitted order of a loop section is checked when the kernel is generated:
+# read, wait, fix-up, use (LogicalScheduler.checkScaleFixOrder).
+# ---------------------------------------------------------------------------
+def _order_items():
+    """Instruction builders for a section with two scale registers (v3, v5), selector v9."""
+    from rocisa.code import Label
+    from rocisa.container import DSModifiers, VOP3PModifiers, vgpr
+    from rocisa.enum import InstType
+    from rocisa.instruction import DSLoadB32, MXMFMAInstruction, SWaitCnt, VPermB32
+    return {
+        "read3": lambda: DSLoadB32(dst=vgpr(3), src=vgpr(20), ds=DSModifiers(offset=0), comment=""),
+        "read5": lambda: DSLoadB32(dst=vgpr(5), src=vgpr(20), ds=DSModifiers(offset=4), comment=""),
+        "data": lambda: DSLoadB32(dst=vgpr(30), src=vgpr(21), ds=DSModifiers(offset=0), comment=""),
+        "wait": lambda: SWaitCnt(dscnt=0, vlcnt=-1, vscnt=-1, comment=""),
+        "wait_gr": lambda: SWaitCnt(vlcnt=0, comment=""),
+        "fix3": lambda: VPermB32(dst=vgpr(3), src0=vgpr(5), src1=vgpr(3), src2=vgpr(9), comment=""),
+        "fix5": lambda: VPermB32(dst=vgpr(5), src0=vgpr(5), src1=vgpr(5), src2=vgpr(9), comment=""),
+        "other_perm": lambda: VPermB32(dst=vgpr(3), src0=vgpr(5), src1=vgpr(3), src2=vgpr(10), comment=""),
+        "bad_fix": lambda: VPermB32(dst=vgpr(3), src0=vgpr(5), src1=vgpr(5), src2=vgpr(9), comment=""),
+        "mfma3": lambda: MXMFMAInstruction(instType=InstType.INST_F8, accType=InstType.INST_F32, variant=[16, 16, 128, 1],
+                                           acc=vgpr(40, 8), a=vgpr(50, 8), b=vgpr(60, 8), acc2=vgpr(40, 8), mxsa=vgpr(3), mxsb=vgpr(7),
+                                           vop3=VOP3PModifiers(op_sel=[0, 0], op_sel_hi=[0, 0]), comment=""),
+        "mfma5": lambda: MXMFMAInstruction(instType=InstType.INST_F8, accType=InstType.INST_F32, variant=[16, 16, 128, 1],
+                                           acc=vgpr(40, 8), a=vgpr(50, 8), b=vgpr(60, 8), acc2=vgpr(40, 8), mxsa=vgpr(5), mxsb=vgpr(7),
+                                           vop3=VOP3PModifiers(op_sel=[0, 0], op_sel_hi=[0, 0]), comment=""),
+        "label": lambda: Label("join", ""),
+    }
+
+
+def _order_check(names):
+    from rocisa.code import Module
+    import tensilelite.Components.Subtile.LogicalScheduler as LS
+    items = _order_items()
+    module = Module("section")
+    for name in names.split():
+        module.add(items[name]())
+    LS.checkScaleFixOrder(module, {9}, "some_kernel: MAINLOOP_C0")
+
+
+@pytest.mark.parametrize("order", [
+    "read3 read5 wait fix3 fix5 mfma3 mfma5",              # an event read in its consumer's slot
+    "read3 read5 data wait fix3 mfma3 fix5 mfma5",         # each fix-up at its register's first consumer
+    "wait fix3 fix5 mfma3 mfma5 read3 read5",              # a prefetched event: read at the end of the previous body
+    "wait fix3 mfma3 read3 fix5 mfma5 read5",              # a register is read again behind its last consumer
+    "read3 read5 wait fix3 fix5 mfma3 label mfma5",
+    "read3 read5 wait other_perm mfma3 mfma5",             # a v_perm_b32 with another selector is not a fix-up
+    "read3 read5 wait mfma3 mfma5",                        # no fix-up in this section (a copy that reuses the fixed dwords)
+])
+def test_scale_fix_order_check_accepts(order):
+    _order_check(order)
+
+
+@pytest.mark.parametrize("order,message", [
+    ("read3 read5 fix3 wait fix5 mfma3 mfma5", "a scale fix-up comes before the read of v3 has been waited for"),
+    ("read3 wait read5 fix3 fix5 mfma3 mfma5", "a scale fix-up comes before the read of v5 has been waited for"),
+    ("read3 read5 wait_gr fix3 fix5 mfma3", "a scale fix-up comes before the read of v3 has been waited for"),
+    ("wait fix3 fix5 read5 mfma5 wait mfma3", "an MFMA comes before the read of its scale register v5 has been waited for"),
+    ("read3 read5 wait mfma3 fix3 fix5 mfma5", "an MFMA comes before the fix-up of its scale register v3"),
+    ("read3 read5 wait fix5 fix3 mfma3 mfma5", "a scale fix-up takes its upper bytes from v5, which is already fixed"),
+    ("read3 read5 wait fix3 fix5 mfma3 fix5 mfma5", "a scale register is fixed twice without a read in between"),
+    ("read3 read5 wait bad_fix mfma3", "a scale fix-up does not keep its own register's lower bytes"),
+])
+def test_scale_fix_order_check_refuses_a_broken_order(order, message):
+    with pytest.raises(SSE.OddScaleSchemeError, match="^some_kernel: MAINLOOP_C0: " + message + ": v_"):
+        _order_check(order)
+
+
+@pytest.mark.parametrize("mi,over", [(_BOTH_ODD_1W, {}), (_BOTH_ODD_2W, {}), (_ODD_M7_2W, _DU256), (_ODD_M13, _DU256)])
+def test_scale_fix_order_is_checked_for_every_loop_section(_gp_gfx950, gfx950_iim, assembler, monkeypatch, mi, over):
+    """Every loop section of a kernel with an odd scale dimension goes through the check; a section without its lgkmcnt(0) wait fails the kernel."""
+    import tensilelite.Components.Subtile.LogicalScheduler as LS
+    import tensilelite.Components.Subtile.InstructionEmitter as IE
+    seen = []
+    real = LS.checkScaleFixOrder
+    def check(module, selectorVgprs, where):
+        seen.append(where.rsplit(": ", 1)[-1])
+        return real(module, selectorVgprs, where)
+    monkeypatch.setattr(LS, "checkScaleFixOrder", check)
+    src = _emit(gfx950_iim, assembler, mi, **over)
+    assert {name for name in _regions(src)} <= set(seen), "every emitted loop body was checked"
+    assert any(name.startswith("MAINLOOP") for name in seen)
+    # the same kernel with every wait for the local reads left out
+    monkeypatch.setattr(IE.InstructionEmitter, "emit_wait_lr", lambda self: [])
+    with pytest.raises(SSE.OddScaleSchemeError, match=r"Cijk_\S+: \w+: (a scale fix-up|an MFMA) comes before the read of (its scale register )?v\d+ has been waited for"):
+        _emit(gfx950_iim, assembler, mi, **over)
+
+
+def test_scale_fix_order_is_not_checked_for_even_kernels(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
+    import tensilelite.Components.Subtile.LogicalScheduler as LS
+    def check(module, selectorVgprs, where):
+        raise AssertionError("checked " + where)
+    monkeypatch.setattr(LS, "checkScaleFixOrder", check)
+    _emit(gfx950_iim, assembler, [16, 16, 128, 1, 1, 4, 4, 2, 2])

@@ -163,8 +163,8 @@ def test_even_non_partitionable_avoids_dual_period(_gp_gfx950, gfx950_iim, assem
 # ---------------------------------------------------------------------------
 # Odd MIWaveTile mxfp8 is also supported off the dual-period path (DU256,
 # single-period scale emit) for tiles that resolve to a single data-DU round:
-# the per-tile scale read is emitted the same way, so they validate and run on
-# DU256 instead of being rejected.  (Multi-data-DU tiles at DU256 are a
+# the scale scheme of the odd dimension is emitted the same way, so they
+# validate and run on DU256 instead of being rejected.  (Multi-data-DU tiles at DU256 are a
 # separate, pre-existing PGR2 restriction, not an odd-tile limit.)
 # ---------------------------------------------------------------------------
 _DU256_VALID = [_ODD_M3, _ODD_M5_1W, _BOTH_ODD, _SKINNY_MWG, _SKINNY_SQ]
@@ -197,7 +197,8 @@ def test_shared_gr_rejected_off_dual_period(_gp_gfx950, gfx950_iim, assembler):
 
 
 # ---------------------------------------------------------------------------
-# Codegen: the emitted assembly has the per-tile scale structure.
+# Codegen: the kernels generate (the structure of the scale schemes is
+# checked in test_subtile_mxfp8_odd_scale_modes.py).
 # ---------------------------------------------------------------------------
 def _emit(gfx950_iim, assembler, mi, depth_u=128, **over):
     from tensilelite.Toolchain.Validators import validateToolchain
@@ -230,22 +231,17 @@ def _emit(gfx950_iim, assembler, mi, depth_u=128, **over):
     pytest.fail("no kernel object generated")
 
 
-def _scale_reads(src, tc):
-    """[(what, index, address register)] of the main-loop-style scale ds_reads."""
-    import re
-    pat = re.compile(r"ds_read_b32 v\d+, (v\d+) offset:\d+\s*// scale%s\[(tile|group)(\d+)," % tc)
-    return sorted({(m.group(2), int(m.group(3)), m.group(1)) for m in pat.finditer(src)})
-
-
 @pytest.mark.parametrize("mi", _ODD_SUPPORTED)
 def test_odd_mxfp8_emits(_gp_gfx950, gfx950_iim, assembler, mi):
     _emit(gfx950_iim, assembler, mi)
 
 
-def test_even_tile_keeps_pair_scale_reads(_gp_gfx950, gfx950_iim, assembler):
+def test_even_tile_has_no_start_parity(_gp_gfx950, gfx950_iim, assembler):
+    """An even kernel starts every wave and workgroup on a swizzle-group boundary: no parity register, no byte fix-up."""
+    import re
     src = _emit(gfx950_iim, assembler, _EVEN)
-    assert {w for w, _, _ in _scale_reads(src, "MXSA") + _scale_reads(src, "MXSB")} == {"group"}
-    assert "swizzle group?" not in src and "ScaleByteOff" not in src
+    assert "sgprScaleStartParity" not in src
+    assert not re.search(r"^v_perm_b32 ", src, re.M)
 
 
 

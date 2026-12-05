@@ -4,7 +4,8 @@
 # workgroups share one group.  These shapes tile the 16-wide dimension across many
 # workgroups (odd and even counts, partial last tile, up to 8192) and use K at exact
 # scale epochs, odd half-epochs and deep K, to exercise the per-workgroup scale SRD
-# base (floor(WG*MT/swizzleSize0)) and the byte-offset scale local read.
+# base (floor(WG*MT/swizzleSize0)) and the aligned scale local read with its
+# start-parity byte fix-up (the one-register "perm" scheme).
 #
 # DestDataType is s (float32) ON PURPOSE: the client's BFloat16 tolerance is
 # 0.1*(|a|+|b|+1), which lets a ~20% error pass; float32 uses 2e-4.

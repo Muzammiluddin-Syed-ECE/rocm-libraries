@@ -11159,7 +11159,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         # is per wave instead, computed in the setup code.
         for _d, _tc in ((0, "MXSA"), (1, "MXSB")):
           if isOddScaleDim(kernel, _d) and kernel["MIWaveGroup"][_d] == 1:
-            requiredUnalignedSgprVar.append("ScaleByteOff%s" % _tc)
+            requiredUnalignedSgprVar.append("ScaleStartParity%s" % _tc)
       if kernel["ProblemType"]["Sparse"] and kernel["LocalWriteUseSgprMetadata"]:
         requiredUnalignedSgprVar.append("SwapMetadata")
 

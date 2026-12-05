@@ -10,7 +10,7 @@ from functools import singledispatch
 from typing import Dict, List, NamedTuple, Optional, Tuple, Type
 from .LogicalScheduler import (
       LogicalScheduler, SchedulerConfig as MFMASchedulerConfig,
-      ReadGranularity, GRPlacementStrategy, ScheduleNotConverged)
+      ReadGranularity, GRPlacementStrategy)
 
 from ...Common import printWarning, roundUp, print2, DebugConfig, DataDirection, \
   INDEX_CHARS, IsaVersion, ceilDivide, plsinBlockSchedTile, isMxf4SubtilePath
@@ -1570,7 +1570,7 @@ def mainLoop(writer, kernel):
       candidates = wider
   # Odd-tile scale dimensions read by aligned group dwords ("perm", "modtile";
   # decided per kernel, states.oddScaleScheme).  A schedule serves such a
-  # dimension or it does not (LogicalScheduler.scalePermUnsupported); one that
+  # dimension or it does not (LogicalScheduler.scaleSchemeUnserved); one that
   # does not is not a candidate.
   scaleModeOf = {t: ti.scaleMode for t, ti in (('SA', scaleTiA), ('SB', scaleTiB))
                  if ti is not None and ti.oddTileScale}
@@ -1582,27 +1582,19 @@ def mainLoop(writer, kernel):
   # of a partitioned dimension of n tiles are, in this order:
   #   - the whole dimension;
   #   - the cuts in two at an even tile with the larger piece first, from the
-  #     largest first piece down to half the dimension;
-  #   - the cut in two with the smaller piece first, [s, n - s], for an even s
-  #     between 2n/5 and n/2 (13 tiles: 6 + 7; 256:2x2:13x5 fits no other).
+  #     largest first piece down to half the dimension.
   # Pieces are multiples of the global-read width, as for every odd dimension
-  # (a piece list is taken as given, MFMASchedulerConfig.
-  # _normalize_partition_sizes aligns a size).
+  # (MFMASchedulerConfig._normalize_partition_sizes aligns a size).
   #   "modtile": the pairs need no fix-up; the mod tile is in the last piece.
   #   "perm": every piece but the last also reads the dword of the group
   #     behind it (LogicalScheduler._attach_scale_fix_ops).
   cutDim = None
   if forcedPartition is None and len(candidates) > 1:
-    for t_, idx_, full_, gr_ in (('SA', 0, M, grAGran), ('SB', 1, N, grBGran)):
+    for t_, idx_, full_ in (('SA', 0, M), ('SB', 1, N)):
       if t_ in scaleModeOf and any(c[idx_] != full_ for c in candidates):
         cutDim = (t_, idx_)
         other_ = candidates[0][1 - idx_]
         sizes_ = [full_] + [s_ for s_ in range(full_ - 1, 0, -1) if s_ % SCALE_SUBTILES_PER_GROUP == 0 and 2 * s_ >= full_]
-        step_ = max(SCALE_SUBTILES_PER_GROUP, int(gr_.mn))
-        for s_ in range(full_ - 1, 1, -1):
-          rest_ = full_ - 2 * s_
-          if s_ % step_ == 0 and s_ % SCALE_SUBTILES_PER_GROUP == 0 and 0 < 2 * rest_ < s_:
-            sizes_.append([s_, s_ + rest_])
         candidates = [((s_, other_) if idx_ == 0 else (other_, s_)) for s_ in sizes_]
 
   def buildSchedule(partSizeM, partSizeN):
@@ -1663,17 +1655,10 @@ def mainLoop(writer, kernel):
   # does (the register overflow is then reported where it happens).
   scheduler, chosen, fits, refused = None, None, False, []
   for partSizeM, partSizeN in candidates:
-    try:
-      candidate = buildSchedule(partSizeM, partSizeN)
-    except ScheduleNotConverged as ex:
-      # only a cut given as a piece list is allowed not to converge
-      if not (isinstance(partSizeM, list) or isinstance(partSizeN, list)):
-        raise
-      refused.append("%r x %r: %s" % (partSizeM, partSizeN, ex))
-      continue
-    if candidate.scalePermUnsupported:
+    candidate = buildSchedule(partSizeM, partSizeN)
+    if candidate.scaleSchemeUnserved:
       refused.append("%r x %r: its scale reads do not serve %s" % (
-          partSizeM, partSizeN, ", ".join("\"%s\" on %s" % (scaleModeOf[t], t) for t in sorted(candidate.scalePermUnsupported))))
+          partSizeM, partSizeN, ", ".join("\"%s\" on %s" % (scaleModeOf[t], t) for t in sorted(candidate.scaleSchemeUnserved))))
       continue
     scheduler, chosen = candidate, (partSizeM, partSizeN)
     if fitsBudget(scheduler):
