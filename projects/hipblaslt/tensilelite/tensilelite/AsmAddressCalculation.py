@@ -29,7 +29,7 @@ from rocisa.instruction import MacroInstruction, SAddCU32, SAddU32, SAndB32, \
     VMadI32I24, VMovB32, VMulLOU32, VSubI32, VSubU32
 from rocisa.functions import vectorAddMultiplyBpe, vectorMultiply64Bpe
 from .ExecutionPolicy import isPersistent
-from .Components.Subtile.SubtileScaleEmit import modTileDim, modTileRequire
+from .Components.Subtile.SubtileScaleEmit import isModSlot, modTileDim, modTileRequire
 from .Common import INDEX_CHARS, DataDirection, log2
 
 ##############################################################################
@@ -132,17 +132,12 @@ class AddrCalculation:
         dim 0: the element is the mod slot (the M offset is applied per element).
         dim 1: the column cursor moves by rowInc onto or off the mod tile.
         """
-        mod = modTileDim(self.kernelWriter, dim)
-        if mod is None:
-            return 0
+        kw = self.kernelWriter
         if dim == 0:
-            return 1 if self.coordOffset0 // kernel["MatrixInstM"] == mod[1] - 1 else 0
+            return int(isModSlot(kw, 0, self.coordOffset0))
         if not rowInc:
             return 0
-        matN = kernel["MatrixInstN"]
-        onMod = self.coordOffset1 // matN == mod[1] - 1
-        wasOnMod = (self.coordOffset1 - rowInc) // matN == mod[1] - 1
-        return int(onMod) - int(wasOnMod)
+        return int(isModSlot(kw, 1, self.coordOffset1)) - int(isModSlot(kw, 1, self.coordOffset1 - rowInc))
 
     def emitCoord1Advance(self, rowInc, tmpS01, d0=0, vc0=0, comment=None, scomment=None):
         """
@@ -1097,14 +1092,12 @@ class AddrCalculation:
                 # it steps onto the mod tile, and back when it steps off it.
                 modN = modTileDim(self.kernelWriter, 1) if tc in ('D', 'C', 'TD') else None
                 if modN is not None and numRows:
-                    _, waveTilesN = modN
-                    matN = kernel["MatrixInstN"]
                     modTileRequire(self.kernelWriter, not kernel["CompactLoopStore"] and dst == -1,
                                    "the Srd%s row increment is not the in-place one (CompactLoopStore %s, destination %s)"
                                    % (tc, kernel["CompactLoopStore"], dst))
-                    onMod = self.coordOffset1 // matN == waveTilesN - 1
-                    wasOnMod = (self.coordOffset1 - numRows) // matN == waveTilesN - 1
-                    if onMod != wasOnMod:
+                    step = self._modTileStep(kernel, 1, numRows)
+                    onMod = step > 0
+                    if step:
                         kw = self.kernelWriter
                         sMod = kw.sgprPool.checkOut(1, "modTileSrdInc", preventOverflow=False)
                         # the distance in columns is held by the store arm

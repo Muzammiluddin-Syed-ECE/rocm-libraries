@@ -18,8 +18,7 @@ These tests pin the contract:
     scale emit); a tile whose data global read would start a wave mid-load
     stays rejected there.
   * a small even tile like [2,2] still does not take dual-period at DU128.
-  * the emitted assembly reads an odd dimension's scales as aligned group
-    dwords with the start-parity setup, and leaves an even dimension alone.
+  * an even dimension keeps its pair-per-register scale reads.
 """
 
 import copy
@@ -241,29 +240,6 @@ def _scale_reads(src, tc):
 @pytest.mark.parametrize("mi", _ODD_SUPPORTED)
 def test_odd_mxfp8_emits(_gp_gfx950, gfx950_iim, assembler, mi):
     _emit(gfx950_iim, assembler, mi)
-
-
-def test_odd_scale_structure_multi_wave(_gp_gfx950, gfx950_iim, assembler):
-    # MT160x128: 5 A tiles per wave, two waves in M -> two pair dwords and the wave's mod tile, per-wave parity.
-    import re
-    src = _emit(gfx950_iim, assembler, _ODD_M5_2W)
-    reads = _scale_reads(src, "MXSA")
-    assert [(w, i) for w, i, _ in reads] == [("group", 0), ("group", 1)], reads
-    assert len({r for _, _, r in reads}) == 1
-    modReads = set(re.findall(r"ds_read_b32 v\d+, (v\d+) offset:0\s*// scaleMXSA\[modtile,", src))
-    assert len(modReads) == 1 and modReads.isdisjoint({r for _, _, r in reads}), "the mod tile has its own address register"
-    assert "sgprScaleByteOffMXSA" not in src
-    # the even N dim keeps the pair-per-register path
-    assert [w for w, _, _ in _scale_reads(src, "MXSB")] == ["group", "group"]
-
-
-def test_odd_scale_structure_single_wave(_gp_gfx950, gfx950_iim, assembler):
-    # MT80x128: 5 A tiles in one wave -> three pair dwords; the start parity is the workgroup's.
-    src = _emit(gfx950_iim, assembler, _ODD_M5_1W)
-    reads = _scale_reads(src, "MXSA")
-    assert [(w, i) for w, i, _ in reads] == [("group", i) for i in range(3)], reads
-    assert len({r for _, _, r in reads}) == 1
-    assert "sgprScaleByteOffMXSA" in src
 
 
 def test_even_tile_keeps_pair_scale_reads(_gp_gfx950, gfx950_iim, assembler):

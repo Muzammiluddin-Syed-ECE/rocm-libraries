@@ -60,7 +60,7 @@ from .Components.CustomSchedule import customMainLoopSchedule
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
-from .Components.Subtile.SubtileScaleEmit import oddScaleSchemes
+from .Components.Subtile.SubtileScaleEmit import isOddScaleDim, oddScaleSchemes
 from .Components.DecouplePGR import decouplePGRBlocks, decoupledSingleBuffered, dcpLdsSide, dcpLateFillIncrements
 from .Components.DecouplePGR import tdmWaveIssueOrder, decoupledThickGateRelaxation, dcpThickGateFromTokenPasses, dcpThickGateUncoveredSites, dcpIsFillLabel, DCP_TENSORCNT_RE, DCP_THICK_GATE_TEXT, DCP_THICK_GATE_TOKENS
 from .Components.TDMFuse import tdmWavePartition
@@ -11158,8 +11158,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         # several waves in the dim the macrotile is whole groups and the parity
         # is per wave instead, computed in the setup code.
         for _d, _tc in ((0, "MXSA"), (1, "MXSB")):
-          if kernel["ProblemType"]["MXBlock%s" % _tc[-1]] and kernel["MIWaveTile"][_d] % 2 == 1 \
-              and kernel["MIWaveGroup"][_d] == 1:
+          if isOddScaleDim(kernel, _d) and kernel["MIWaveGroup"][_d] == 1:
             requiredUnalignedSgprVar.append("ScaleByteOff%s" % _tc)
       if kernel["ProblemType"]["Sparse"] and kernel["LocalWriteUseSgprMetadata"]:
         requiredUnalignedSgprVar.append("SwapMetadata")

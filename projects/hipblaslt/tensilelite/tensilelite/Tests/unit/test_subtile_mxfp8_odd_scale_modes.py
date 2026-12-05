@@ -46,8 +46,6 @@ _spec.loader.exec_module(_base)
 gfx950_iim = _base.gfx950_iim
 assembler = _base.assembler
 _gp_gfx950 = _base._gp_gfx950
-_emit = _base._emit
-_scale_reads = _base._scale_reads
 _solve = _base._solve
 
 pytestmark = pytest.mark.unit
@@ -64,6 +62,23 @@ _BOTH_ODD_1W = [16, 16, 128, 1, 1, 5, 5, 1, 1]  # MT80x80: one wave in both dime
 # ---------------------------------------------------------------------------
 # Model
 # ---------------------------------------------------------------------------
+def _perm_selector(parity):
+    """v_perm_b32 selector of the "perm" fix-up for start parity 0 or 1."""
+    return SSE.SCALE_PERM_SEL_IDENTITY + parity * SSE.SCALE_PERM_SEL_DELTA
+
+
+def _mod_owned_tiles(waves, waveTiles, wave):
+    """Macrotile tile indices wave `wave` owns under "modtile", in slot order (pair part, then the mod tile)."""
+    return [wave * (waveTiles - 1) + i for i in range(waveTiles - 1)] + [waves * (waveTiles - 1) + wave]
+
+
+def _mod_valid_rows(waves, waveTiles, wave, valid, tileRows):
+    """Rows of a wave's slots that are in range when `valid` rows of the macrotile are, counted in slot order."""
+    pair = min(max(valid - wave * (waveTiles - 1) * tileRows, 0), (waveTiles - 1) * tileRows)
+    mod = min(max(valid - (waves * (waveTiles - 1) + wave) * tileRows, 0), tileRows)
+    return pair + mod
+
+
 def _perm_b32(src0, src1, sel):
     """v_perm_b32: selector byte 0..3 picks a byte of src1, 4..7 of src0."""
     data = src1.to_bytes(4, "little") + src0.to_bytes(4, "little")
@@ -85,9 +100,9 @@ def _scale(tile, phase):
 def test_selector_constants(parity):
     assert SSE.SCALE_PERM_SEL_IDENTITY == 0x03020100
     assert SSE.SCALE_PERM_SEL_DELTA == 0x03010301
-    assert SSE.scalePermSelector(parity) == (0x03020100, 0x06030401)[parity]
+    assert _perm_selector(parity) == (0x03020100, 0x06030401)[parity]
     # identity for a start on a group boundary
-    assert _perm_b32(0xAABBCCDD, 0x11223344, SSE.scalePermSelector(0)) == 0x11223344
+    assert _perm_b32(0xAABBCCDD, 0x11223344, _perm_selector(0)) == 0x11223344
 
 
 @pytest.mark.parametrize("numTiles", [1, 3, 5, 7, 9, 11, 13, 15])
@@ -95,7 +110,7 @@ def test_selector_constants(parity):
 def test_perm_model_gives_the_even_operand_rule(numTiles, firstTile):
     """Aligned group reads + ascending in-place permute put tile t at register t//2, byte t%2 + 2*phase."""
     parity, firstGroup = firstTile & 1, firstTile >> 1
-    sel = SSE.scalePermSelector(parity)
+    sel = _perm_selector(parity)
     numRegs = (numTiles + 1) // 2
     regs = [_group_dword(_scale, firstGroup + i) for i in range(numRegs)]
     for i in range(numRegs):
@@ -109,14 +124,14 @@ def test_perm_model_gives_the_even_operand_rule(numTiles, firstTile):
 
 def test_perm_applied_twice_corrupts_a_mid_group_start():
     """Why the fix-up must run exactly once per read."""
-    sel = SSE.scalePermSelector(1)
+    sel = _perm_selector(1)
     regs = [_group_dword(_scale, g) for g in range(2)]
     once = [_perm_b32(regs[1], regs[0], sel), _perm_b32(regs[1], regs[1], sel)]
     twice = [_perm_b32(once[1], once[0], sel), _perm_b32(once[1], once[1], sel)]
     assert once[0].to_bytes(4, "little")[0] == _scale(1, 0)
     assert twice[0] != once[0]
     # ... and is harmless (identity) for a start on a group boundary
-    sel0 = SSE.scalePermSelector(0)
+    sel0 = _perm_selector(0)
     assert _perm_b32(regs[1], _perm_b32(regs[1], regs[0], sel0), sel0) == regs[0]
 
 
@@ -171,41 +186,164 @@ def test_scheme_does_not_depend_on_the_environment(_gp_gfx950, gfx950_iim, assem
 # ---------------------------------------------------------------------------
 # Emitted structure
 # ---------------------------------------------------------------------------
-_FIX = re.compile(r"v_perm_b32 (v\d+), (v\d+), (v\d+), (v\d+)\s*// scale(MXS[AB])\[group(\d+)\]: start-parity byte fix-up")
-_MFMA = re.compile(r"v_mfma_scale\S* \S+ \S+ \S+ \S+ (v\d+), (v\d+) op_sel:\[(\d),(\d)\] op_sel_hi:\[(\d),(\d)\].*// MFMA C\[(\d+),(\d+)\]")
-_READ = re.compile(r"ds_read_b32 (v\d+), (v\d+) offset:(\d+)\s*// scale(MXS[AB])\[(tile|group)(\d+),")
+#
+# The structure is read from the instructions: which registers are scale
+# registers follows from the MFMAs' scale operands, a scale read is a
+# ds_read_b32 through an address register such a read uses, a fix-up is a
+# v_perm_b32 on a scale register, and the tile of an MFMA follows from its
+# accumulator.  Comments are not looked at.  (The loop bodies are found by the
+# "/* <body> start */" markers the writer brackets them with.)
+_MFMA_RE = re.compile(r"^v_mfma_scale\S* (\S+), \S+, \S+, \S+, (v\d+), (v\d+) op_sel:\[(\d),(\d)\] op_sel_hi:\[(\d),(\d)\]", re.M)
+_READ_RE = re.compile(r"^ds_read_b32 (v\d+), (v\d+) offset:(\d+)", re.M)
+_PERM_RE = re.compile(r"^v_perm_b32 (v\d+), (v\d+), (v\d+), (v\d+)", re.M)
+_WAIT_LR = "s_waitcnt lgkmcnt(0)"
+_KERNELS = []     # (source, MatrixInstruction) of the kernels emitted last, newest first
+
+
+def _emit(gfx950_iim, assembler, mi, **over):
+    src = _base._emit(gfx950_iim, assembler, mi, **over)
+    _KERNELS.insert(0, (src, list(mi)))
+    del _KERNELS[12:]
+    return src
+
+
+class _Mfma:
+    """One MFMA: scale registers, byte selects, K phases and the MMA tile (a, b) its accumulator belongs to."""
+    def __init__(self, m, tilesM):
+        self.pos, self.sa, self.sb = m.start(), m.group(2), m.group(3)
+        self.selA, self.selB, self.hiA, self.hiB = (int(m.group(i)) for i in (4, 5, 6, 7))
+        acc = re.match(r"acc\[(\d+):", m.group(1))
+        # a D tile that spilled into the vgprs has no accumulator to tell its index by
+        self.a, self.b = divmod(int(acc.group(1)) // 4, tilesM)[::-1] if acc else (None, None)
+
+    def scale(self, tc):
+        """(register, byte select, K phase, tile along the tensor's dimension)"""
+        return (self.sa, self.selA, self.hiA, self.a) if tc == "MXSA" else (self.sb, self.selB, self.hiB, self.b)
+
+
+class _Scale:
+    """The scale path of one tensor (MXSA / MXSB) of a kernel.
+
+    A register is the tensor's where an MFMA of the same loop body takes it as that tensor's scale operand
+    (registers are reassigned between the main loop and the tail).  The address registers of its reads and the
+    selector of its fix-ups follow from those and hold for the whole kernel.
+    """
+    def __init__(self, src, mi, tc):
+        self.tc, self.tilesM = tc, mi[5]
+        self.addrs, self.selectors, self.loopRegs = set(), set(), set()
+        offsets = {}
+        for name, text in _regions(src).items():
+            mine = self.operands(text)
+            if not name.startswith("TAILLOOP"):
+                self.loopRegs |= mine
+            self.addrs |= {m.group(2) for m in _READ_RE.finditer(text) if m.group(1) in mine}
+            self.selectors |= {m.group(4) for m in _PERM_RE.finditer(text) if m.group(1) in mine}
+        for m in _READ_RE.finditer(src):
+            if m.group(2) in self.addrs:
+                offsets.setdefault(m.group(2), set()).add(int(m.group(3)))
+        # the pair dwords are read at successive offsets through one register; a wave's mod tile through its own
+        self.pairAddr = max(sorted(offsets), key=lambda a: len(offsets[a])) if offsets else None
+        self.modAddr = next((a for a in sorted(offsets) if a != self.pairAddr), None)
+        self.offsets = sorted(offsets.get(self.pairAddr, ()))
+
+    def mfmas(self, text):
+        return [_Mfma(m, self.tilesM) for m in _MFMA_RE.finditer(text)]
+
+    def operands(self, text):
+        """Registers the MFMAs of `text` take as this tensor's scale operand and not as the other tensor's."""
+        mf = self.mfmas(text)
+        mine, other = {m.sa for m in mf}, {m.sb for m in mf}
+        return mine - other if self.tc == "MXSA" else other - mine
+
+    def reads(self, text):
+        """[(position, destination, address register, pair index or None for the mod tile)]"""
+        return [(m.start(), m.group(1), m.group(2), self.offsets.index(int(m.group(3))) if m.group(2) == self.pairAddr else None)
+                for m in _READ_RE.finditer(text) if m.group(2) in self.addrs]
+
+    def fixes(self, text):
+        """[(position, destination, src0, src1, selector)]"""
+        return [(m.start(),) + m.groups() for m in _PERM_RE.finditer(text) if m.group(4) in self.selectors]
+
+    def index(self, text, reg):
+        """Pair index of a scale register: the rank of the offset its dword is read at (by the read nearest before `text` ends)."""
+        return [i for _, dst, addr, i in self.reads(text) if dst == reg and addr == self.pairAddr][-1]
+
+
+def _scale_path(text, tc):
+    """(the scale path of the kernel `text` is (a part of), the kernel's source)"""
+    src, mi = next((src, mi) for src, mi in _KERNELS if text in src)
+    return _Scale(src, mi, tc), src
+
+
+def _uses_mod_tile(src, tc):
+    """Does the kernel read a mod tile of tc: one scale dword through an address register of its own?"""
+    return _scale_path(src, tc)[0].modAddr is not None
+
+
+def _mod_fixups(text, tc):
+    """[(destination, src0, src1)] of the fix-ups of a "modtile" tensor."""
+    sc, _ = _scale_path(text, tc)
+    return [f[1:4] for f in sc.fixes(text)] if sc.modAddr is not None else []
+
+
+def _gr_follows_ownership(src, tc, waves, waveTiles):
+    """Is the last global-read strip of a wave its mod tile: a per-wave strip offset W*(n-1) - p*(n-2) tiles, times the row stride?"""
+    base, perWave = SSE.modTileDistance(waves, waveTiles)
+    stride = "A0I" if tc == "MXSA" else "B1J"
+    return bool(re.search(r"^s_mul_i32 (s\d+), \1, 0x%x\b[^\n]*\ns_sub_u32 \1, 0x%x, \1\b[^\n]*\n(?:s_mul_i32 s\d+, \1, s\[sgprStride%s\][^\n]*\n)+"
+                          % (perWave * 16, (base + waveTiles - 1) * 16, stride), src, re.M))
+
+
+def _guard_counts_slots(src, tc, waveTiles):
+    """Does the edge guard of the dimension count a wave's valid rows / columns in slot order: pair part (clamped) + mod tile?"""
+    guard = r"s\[sgprSubtile%sGuard\]" % ("M" if tc == "MXSA" else "N")
+    return bool(re.search(r"^s_min_u32 %s, %s, %d\b[^\n]*\ns_add_u32 %s, %s, s\d+\b" % (guard, guard, (waveTiles - 1) * 16, guard, guard), src, re.M))
+
+
+def _dist_entries(text, waves, waveTiles):
+    """[(sgpr, "rows" | "columns", end position)] of the computations of a mod tile's per-wave distance (W-1)*(n-1) - w*(n-2) tiles."""
+    base, perWave = SSE.modTileDistance(waves, waveTiles)
+    pat = re.compile(r"^v_readfirstlane_b32 (s\d+), v\[vgprSerial\][^\n]*\ns_lshr_b32 \1, \1, \d+\b[^\n]*\n(s_and_b32 \1, \1, \d+\b[^\n]*\n)?"
+                     r"s_mul_i32 \1, \1, %d\b[^\n]*\ns_sub_u32 \1, %d, \1\b[^\n]*\n" % (perWave * 16, base * 16), re.M)
+    return [(m.group(1), "rows" if m.group(2) else "columns", m.end()) for m in pat.finditer(text)]
+
+
+def _address_moves(text):
+    """[(address vgpr, sgpr)] of the "v_add_u32 a, a, s ... v_sub_u32 a, a, s" pairs: an address moved onto a mod tile and back."""
+    return [(m.group(1), m.group(2)) for m in
+            re.finditer(r"^v_add_u32 (v\d+), \1, (s\d+)\b[^\n]*\n(?:(?!v_add_u32 \1, \1,)[^\n]*\n)*?v_sub_u32 \1, \1, \2\b", text, re.M)]
 
 
 def _regions(src):
-    """{label: text} of the loop bodies, by their start/end comments."""
+    """{label: text} of the loop bodies, by their start/end markers."""
     out = {}
     for m in re.finditer(r"/\* (\w+) start \*/\n(.*?)/\* \1 end \*/", src, re.S):
         out[m.group(1)] = m.group(2)
     return out
 
 
-def _mfma_block(lines, at):
-    """(line of the "partition=.. subIterK=.." marker, lines of the MFMAs) of the scheduler's MFMA block around line `at`."""
-    marks = [i for i, l in enumerate(lines) if re.match(r"/\* partition=\d+ subIterK=\d+ \*/", l)]
-    start = max(i for i in marks if i <= at)
-    end = min([i for i in marks if i > at] or [len(lines)])
-    return start, [i for i in range(start, end) if lines[i].startswith("v_mfma")]
+def _scale_reads(text, tc):
+    """Sorted [(pair index, address register)] of the pair-dword reads of tc."""
+    sc, _ = _scale_path(text, tc)
+    return sorted({(i, addr) for _, _, addr, i in sc.reads(text) if i is not None and addr == sc.pairAddr})
 
 
 def _fixups(text, tc):
-    return [(int(m.group(6)), m.group(1), m.group(2), m.group(3), m.group(4))
-            for m in _FIX.finditer(text) if m.group(5) == tc]
+    """[(pair index, destination, src0, src1, selector)] of the "perm" fix-ups of tc, in emission order."""
+    sc, src = _scale_path(text, tc)
+    if sc.modAddr is not None:
+        return []
+    return [(sc.index(src[:src.index(text) + pos], dst), dst, src0, src1, sel) for pos, dst, src0, src1, sel in sc.fixes(text)]
 
 
 def _check_region(text, tc, numTiles):
     """A region that reads tc's scales fixes each register once, after the reads; one that does not, never."""
-    reads = [(int(m.group(6)), m.group(1), m.group(2), int(m.group(3)))
-             for m in _READ.finditer(text) if m.group(4) == tc]
+    sc, _ = _scale_path(text, tc)
+    reads = [(i, dst, addr) for _, dst, addr, i in sc.reads(text)]
     fixes = _fixups(text, tc)
     numRegs = (numTiles + 1) // 2
     if not reads:
         return 0, fixes
-    assert all(m.group(5) == "group" for m in _READ.finditer(text) if m.group(4) == tc)
     assert len(reads) % numRegs == 0
     assert len({r[2] for r in reads}) == 1, "one address register"
     assert len(fixes) == len(reads), "one fix-up per scale register read"
@@ -220,6 +358,15 @@ def _check_region(text, tc, numTiles):
     return len(reads) // numRegs, fixes
 
 
+def _first_use(sc, text):
+    """{scale register: (position, tile) of the first MFMA of `text` that uses it}"""
+    out = {}
+    for m in sc.mfmas(text):
+        reg, _, _, tile = m.scale(sc.tc)
+        out.setdefault(reg, (m.pos, tile))
+    return out
+
+
 def test_even_dimensions_emit_no_fixup(_gp_gfx950, gfx950_iim, assembler):
     src = _emit(gfx950_iim, assembler, [16, 16, 128, 1, 1, 4, 4, 2, 2])
     assert "v_perm_b32" not in src
@@ -228,9 +375,9 @@ def test_even_dimensions_emit_no_fixup(_gp_gfx950, gfx950_iim, assembler):
 def test_perm_structure_dual_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     src = _emit(gfx950_iim, assembler, _ODD_M5_1W)
     # three aligned group reads through one address register; the even N dim is untouched
-    assert sorted({(w, i) for w, i, _ in _scale_reads(src, "MXSA")}) == [("group", 0), ("group", 1), ("group", 2)]
-    assert len({r for _, _, r in _scale_reads(src, "MXSA")}) == 1
-    assert "scaleMXSB" in src and not _fixups(src, "MXSB")
+    assert [i for i, _ in _scale_reads(src, "MXSA")] == [0, 1, 2]
+    assert len({r for _, r in _scale_reads(src, "MXSA")}) == 1
+    assert _scale_reads(src, "MXSB") and not _fixups(src, "MXSB")
     regions = _regions(src)
     counts = {name: _check_region(text, "MXSA", 5)[0] for name, text in regions.items()}
     # one scale epoch = two data iterations: read (and fix) in the first body only
@@ -248,41 +395,36 @@ def test_perm_structure_dual_period(_gp_gfx950, gfx950_iim, assembler, monkeypat
     assert len(sels) == 1
 
 
-def test_perm_fixup_precedes_the_first_mfma_and_operands_follow_the_even_rule(
-        _gp_gfx950, gfx950_iim, assembler, monkeypatch):
+def test_perm_fixup_precedes_the_first_use_and_operands_follow_the_even_rule(_gp_gfx950, gfx950_iim, assembler):
     src = _emit(gfx950_iim, assembler, _ODD_M5_1W)
-    body = _regions(src)["MAINLOOP_C0"]
-    lines = body.splitlines()
-    firstMfma = next(i for i, l in enumerate(lines) if l.startswith("v_mfma"))
-    fixLines = [i for i, l in enumerate(lines) if _FIX.search(l)]
-    readLines = [i for i, l in enumerate(lines) if "// scaleMXSA[" in l and l.startswith("ds_read_b32")]
-    waitLines = [i for i, l in enumerate(lines) if "Wait for LR to complete" in l]
-    assert max(readLines) < min(fixLines)
-    assert any(max(readLines) < w < min(fixLines) for w in waitLines), "reads must have returned"
+    regions = _regions(src)
+    body = regions["MAINLOOP_C0"]
+    sc, _ = _scale_path(body, "MXSA")
+    reads, fixes, mfmas = sc.reads(body), sc.fixes(body), sc.mfmas(body)
+    waits = [m.start() for m in re.finditer(re.escape(_WAIT_LR), body)]
+    assert max(r[0] for r in reads) < min(f[0] for f in fixes)
+    assert any(max(r[0] for r in reads) < w < min(f[0] for f in fixes) for w in waits), "reads must have returned"
     pairReg = {g: dst for g, dst, _, _, _ in _fixups(body, "MXSA")}
-    # each register is fixed in front of the block of MFMAs (one partition's) that first uses it: the pairs of
-    # the first partition (tiles 0..2) at the top of the loop, the last pair where the second one (tiles 3, 4) starts
-    firstUse = {}
-    for i, l in enumerate(lines):
-        m = _MFMA.search(l)
-        if m:
-            firstUse.setdefault(m.group(1), (i, int(m.group(7))))
-    fixAt = {m.group(1): i for i, l in enumerate(lines) for m in [_FIX.search(l)] if m}
+    # each register is fixed in front of its first use, with only MFMAs of other registers' tiles and fix-ups
+    # before it since the wait: the pairs of the first partition (tiles 0..2) at the top of the loop, the last
+    # pair where a later partition first uses tile 4
+    firstUse = _first_use(sc, body)
+    fixAt = {dst: pos for pos, dst, _, _, _ in fixes}
     assert set(fixAt) == set(pairReg.values())
     for reg, at in fixAt.items():
-        block, blockMfmas = _mfma_block(lines, firstUse[reg][0])
-        assert block < at < blockMfmas[0], "%s is fixed at the head of the block that first uses it" % reg
-    assert max(fixAt[pairReg[0]], fixAt[pairReg[1]]) < firstMfma == firstUse[pairReg[0]][0]
+        assert at < firstUse[reg][0], "%s is fixed before its first use" % reg
+    assert max(fixAt[pairReg[0]], fixAt[pairReg[1]]) < mfmas[0].pos == firstUse[pairReg[0]][0]
     assert fixAt[pairReg[2]] > firstUse[pairReg[1]][0] and firstUse[pairReg[2]][1] == 4, "the last pair waits for a later partition"
+    assert not [m for m in mfmas if fixAt[pairReg[2]] < m.pos < firstUse[pairReg[2]][0] and m.a is not None and m.a < 3], \
+        "nothing of the first partition between the fix-up and the first use"
     # ... and its source register is still as read: no fix-up of a later pair comes first
     assert [g for g, *_ in _fixups(body, "MXSA")] == [0, 1, 2]
     seen = set()
-    for region in ("MAINLOOP_C0", "MAINLOOP_C1"):
-        phase = region[-1]
-        for m in _MFMA.finditer(_regions(src)[region]):
-            sa, selA, hiA, a = m.group(1), m.group(3), m.group(5), int(m.group(7))
-            assert sa == pairReg[a // 2], "tile %d reads the pair register" % a
-            assert selA == str(a % 2) and hiA == phase
+    for phase, region in enumerate(("MAINLOOP_C0", "MAINLOOP_C1")):
+        for m in sc.mfmas(regions[region]):
+            reg, sel, hi, a = m.scale("MXSA")
+            assert reg == pairReg[a // 2], "tile %d reads the pair register" % a
+            assert sel == a % 2 and hi == phase
             seen.add(a)
     assert seen == set(range(5))
 
@@ -310,9 +452,14 @@ def test_perm_partitioned_dimension_dual_period(_gp_gfx950, gfx950_iim, assemble
     regions = _regions(src)
     assert _check_region(regions["MAINLOOP_C0"], "MXSA", 9)[0] == 1
     pairReg = {g: dst for g, dst, _, _, _ in _fixups(regions["MAINLOOP_C0"], "MXSA")}
-    for m in _MFMA.finditer(regions["MAINLOOP_C0"]):
-        a = int(m.group(7))
-        assert m.group(1) == pairReg[a // 2] and m.group(3) == str(a % 2)
+    sc, _ = _scale_path(src, "MXSA")
+    used = set()
+    for m in sc.mfmas(regions["MAINLOOP_C0"]):
+        reg, sel, _, a = m.scale("MXSA")
+        if a is not None:       # (the D tiles that spilled into the vgprs have no accumulator to tell their tile by)
+            assert reg == pairReg[a // 2] and sel == a % 2
+            used.add(a)
+    assert used == set(range(9))
 
 
 # ---------------------------------------------------------------------------
@@ -328,57 +475,51 @@ _ODD_M13 = [16, 16, 128, 1, 1, 13, 4, 1, 4]      # MT208x256: M partitioned
 def test_perm_single_period_fixes_at_the_first_consumer(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     src = _emit(gfx950_iim, assembler, _ODD_M7_1W, **_DU256)
     regions = _regions(src)
+    sc, _ = _scale_path(src, "MXSA")
     numRegs = 4
     bodies = [n for n in regions if n.startswith(("MAINLOOP_C", "NLL_C"))]
     assert len([n for n in bodies if n.startswith("MAINLOOP_C")]) >= 2
+    fixedIn = {}
     for name in bodies:
-        lines = regions[name].splitlines()
-        fixLines = [i for i, l in enumerate(lines) if _FIX.search(l) and "scaleMXSA" in l]
-        assert len(fixLines) == numRegs, "%s: one fix-up of the dimension per body" % name
-        firstMfma = next(i for i, l in enumerate(lines) if l.startswith("v_mfma"))
-        assert max(fixLines) < firstMfma
-        assert any("Wait for LR to complete" in l for l in lines[:min(fixLines)])
+        text = regions[name]
+        fixes, mfmas = sc.fixes(text), sc.mfmas(text)
+        assert len(fixes) == numRegs, "%s: one fix-up of the dimension per body" % name
+        assert max(f[0] for f in fixes) < mfmas[0].pos
+        assert _WAIT_LR in text[:min(f[0] for f in fixes)]
         # the registers fixed are the ones this body's MFMAs read ...
-        fixed = [_FIX.search(lines[i]).group(1) for i in fixLines]
-        used = {m.group(1) for m in _MFMA.finditer(regions[name])}
-        assert used == set(fixed)
+        fixedIn[name] = {f[1] for f in fixes}
+        assert {m.sa for m in mfmas} == fixedIn[name]
         # ... and not the ones the body prefetches for the next one (main loop only)
-        prefetched = {m.group(1) for m in _READ.finditer(regions[name]) if m.group(4) == "MXSA"}
+        prefetched = {dst for _, dst, _, _ in sc.reads(text)}
         if name.startswith("MAINLOOP_C"):
-            assert prefetched and prefetched.isdisjoint(fixed)
+            assert prefetched and prefetched.isdisjoint(fixedIn[name])
     # consecutive main-loop copies alternate the register set
-    c0 = {_FIX.search(l).group(1) for l in regions["MAINLOOP_C0"].splitlines() if _FIX.search(l)}
-    c1 = {_FIX.search(l).group(1) for l in regions["MAINLOOP_C1"].splitlines() if _FIX.search(l)}
-    assert c0.isdisjoint(c1)
+    assert fixedIn["MAINLOOP_C0"].isdisjoint(fixedIn["MAINLOOP_C1"])
     assert _check_region(regions["TAILLOOP"], "MXSA", 7)[0] == 1
-
-
-_PIECE_READ = re.compile(r"ds_read_b32 (v\d+), (v\d+) offset:(\d+)\s*// scale(MXS[AB])\[group(\d+),K=\d+\]: load 4B from LDS"
-                         r"( \(the group behind this piece)?")
 
 
 def _piece_events(text, tc):
     """Scale read events of tc in emission order: [(pair registers, register of the group behind the piece or None)].
 
-    The reads of one event come in ascending group order (other instructions may sit between them); a read of the
-    group behind a piece ends its event.
+    The reads of one event come in ascending group order (other instructions may sit between them).  A read into
+    a register that is no MFMA operand is that of the group behind a piece; it ends its event.
     """
+    sc, _ = _scale_path(text, tc)
+    marks = sorted([(pos, "read", dst, i) for pos, dst, _, i in sc.reads(text)] + [(f[0], "fix", f[1], None) for f in sc.fixes(text)])
     events, cur, lastGroup = [], None, -1
-    for line in text.splitlines():
-        m = _PIECE_READ.search(line)
-        if m and m.group(4) == tc:
-            group = int(m.group(5))
-            if cur is None or group <= lastGroup:
-                cur = [[], None]
-                events.append(cur)
-            lastGroup = group
-            if m.group(6):
-                cur[1] = m.group(1)
-                cur = None
-            else:
-                cur[0].append(m.group(1))
-        elif "v_perm_b32" in line and "scale" + tc in line:
+    for _, kind, reg, group in marks:
+        if kind == "fix":
             cur = None
+            continue
+        if cur is None or group <= lastGroup:
+            cur = [[], None]
+            events.append(cur)
+        lastGroup = group
+        if reg not in sc.loopRegs:
+            cur[1] = reg
+            cur = None
+        else:
+            cur[0].append(reg)
     return [(tuple(regs), behind) for regs, behind in events]
 
 
@@ -390,7 +531,7 @@ def _piece_events(text, tc):
 def test_perm_on_a_partitioned_dimension_single_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch, mi, tc, numTiles):
     """The dimension is cut at an even tile; the first piece also reads the dword of the group behind it."""
     src = _emit(gfx950_iim, assembler, mi, **_DU256)
-    assert {w for w, _, _ in _scale_reads(src, tc)} == {"group"}
+    assert _scale_reads(src, tc) and not _uses_mod_tile(src, tc)
     regions = _regions(src)
     loops = {n: t for n, t in regions.items() if n != "TAILLOOP"}
     sizes = set()
@@ -432,7 +573,7 @@ def test_perm_piece_model(numTiles, parity):
     Registers are per tile (the pair dword in the even tile's); a piece that ends inside the dimension reads the
     next group's dword into its last (odd) tile's register and the last pair takes its second tile from there.
     """
-    sel = SSE.scalePermSelector(parity)
+    sel = _perm_selector(parity)
     dword = lambda g: _group_dword(lambda t, ph: _scale(t - parity, ph) if 0 <= t - parity < numTiles else 0xEE, g)
     for cut in range(2, numTiles, 2):
         for cuts in ([cut], list(range(cut, numTiles, cut))):
@@ -488,7 +629,8 @@ def test_one_tile_perm_dual_period(_gp_gfx950, gfx950_iim, assembler, monkeypatc
         for _, dst, src0, src1, _sel in _fixups(src, "MXSA"):
             assert dst == src0 == src1, "self-permute"
         # the tile's byte select stays 0 / phase
-        assert {(m.group(3), m.group(5)) for m in _MFMA.finditer(regions["MAINLOOP_C0"])} == {("0", "0")}
+        sc, _ = _scale_path(src, "MXSA")
+        assert {(m.selA, m.hiA) for m in sc.mfmas(regions["MAINLOOP_C0"])} == {(0, 0)}
 
 
 def test_one_tile_perm_single_period_16x16(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
@@ -498,15 +640,16 @@ def test_one_tile_perm_single_period_16x16(_gp_gfx950, gfx950_iim, assembler, mo
     bodies = [n for n in regions if n.startswith(("MAINLOOP_C", "NLL_C"))]
     assert bodies
     for name in bodies:
-        lines = regions[name].splitlines()
-        mfmas = [i for i, l in enumerate(lines) if l.startswith("v_mfma")]
-        assert len(mfmas) == 2, "two K phases per body"
+        text = regions[name]
         for tc in ("MXSA", "MXSB"):
-            fix = [i for i, l in enumerate(lines) if _FIX.search(l) and ("scale" + tc) in l]
-            assert len(fix) == 1 and fix[0] < mfmas[0], "%s %s: one fix-up, ahead of the first K phase" % (name, tc)
-        ops = [_MFMA.search(lines[i]) for i in mfmas]
-        assert ops[0].group(1) == ops[1].group(1) and ops[0].group(2) == ops[1].group(2), "same dwords for both K phases"
-        assert (ops[0].group(5), ops[1].group(5)) == ("0", "1")
+            sc, _ = _scale_path(src, tc)
+            mfmas = sc.mfmas(text)
+            assert len(mfmas) == 2, "two K phases per body"
+            fix = sc.fixes(text)
+            assert len(fix) == 1 and fix[0][0] < mfmas[0].pos, "%s %s: one fix-up, ahead of the first K phase" % (name, tc)
+            ops = [m.scale(tc) for m in mfmas]
+            assert ops[0][0] == ops[1][0], "same dword for both K phases"
+            assert (ops[0][2], ops[1][2]) == (0, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -519,7 +662,7 @@ _MOD_SHAPES = [(w, n) for w in (2, 4) for n in (3, 5, 7, 9, 11, 13, 15)]
 
 @pytest.mark.parametrize("waves,n", _MOD_SHAPES)
 def test_modtile_ownership_model(waves, n):
-    owned = [SSE.modTileOwnedTiles(waves, n, w) for w in range(waves)]
+    owned = [_mod_owned_tiles(waves, n, w) for w in range(waves)]
     # every tile of the macrotile exactly once
     assert sorted(t for o in owned for t in o) == list(range(waves * n))
     for w, o in enumerate(owned):
@@ -543,26 +686,26 @@ def test_modtile_guard_count_matches_slot_validity(waves, n):
     """One valid-row count per wave, in slot order, reproduces the validity of every row of every slot."""
     for valid in range(0, 16 * waves * n + 40):
         for w in range(waves):
-            slots = SSE.modTileOwnedTiles(waves, n, w)
+            slots = _mod_owned_tiles(waves, n, w)
             rowsValid = [16 * t + r < valid for t in slots for r in range(16)]
-            count = SSE.modTileValidRows(waves, n, w, valid)
+            count = _mod_valid_rows(waves, n, w, valid, 16)
             assert count == sum(rowsValid)
             # monotonic: the valid rows are exactly the first `count` rows in slot order,
             # so "blocks = ceil(count/16)" and "partial rows = count % 16" describe them
             assert rowsValid == [i < count for i in range(16 * n)], (valid, w)
             # a mod tile in range implies every pair tile of every wave in range
             if rowsValid[16 * (n - 1)]:
-                assert all(SSE.modTileValidRows(waves, n, v, valid) >= 16 * (n - 1) for v in range(waves))
+                assert all(_mod_valid_rows(waves, n, v, valid, 16) >= 16 * (n - 1) for v in range(waves))
 
 
 @pytest.mark.parametrize("waves,n", [(2, 3), (2, 9), (4, 3), (4, 7)])
 def test_modtile_scale_bytes_model(waves, n):
     """Pair part: plain even rule.  Mod tile: aligned read of its group, self-permute for odd waves, byte 0."""
     for w in range(waves):
-        tiles = SSE.modTileOwnedTiles(waves, n, w)
+        tiles = _mod_owned_tiles(waves, n, w)
         regs = [_group_dword(_scale, tiles[0] // 2 + i) for i in range((n - 1) // 2)]
         mod = _group_dword(_scale, tiles[-1] // 2)
-        mod = _perm_b32(mod, mod, SSE.scalePermSelector(w & 1))
+        mod = _perm_b32(mod, mod, _perm_selector(w & 1))
         for slot, tile in enumerate(tiles[:-1]):
             for phase in (0, 1):
                 assert regs[slot // 2].to_bytes(4, "little")[slot % 2 + 2 * phase] == _scale(tile, phase)
@@ -633,52 +776,51 @@ def test_modtile_structure(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     src = _emit(gfx950_iim, assembler, _ODD_M5_2W)
     regions = _regions(src)
     body = regions["MAINLOOP_C0"]
-    reads = re.findall(r"ds_read_b32 (v\d+), (v\d+) offset:(\d+)\s*// scaleMXSA\[(group\d|modtile),", body)
-    assert [r[3] for r in reads] == ["group0", "group1", "modtile"], reads
-    assert reads[0][1] == reads[1][1] != reads[2][1], "the mod tile has its own address register"
-    assert reads[2][2] == "0"
-    fix = re.findall(r"v_perm_b32 (v\d+), (v\d+), (v\d+), v\d+\s*// scaleMXSA\[modtile\]", body)
-    assert fix == [(reads[2][0],) * 3], "one self-permute, on the mod tile's register"
-    # ... in front of the first MFMA that uses the mod tile (tile 4, in the second partition), not at the loop top
-    lines = body.splitlines()
-    fixAt = next(i for i, l in enumerate(lines) if l.startswith("v_perm_b32"))
-    mfmas = [(i, m) for i, l in enumerate(lines) for m in [_MFMA.search(l)] if m]
-    firstMod = next(i for i, m in mfmas if m.group(1) == reads[2][0])
-    block, blockMfmas = _mfma_block(lines, firstMod)
-    assert mfmas[0][0] < block < fixAt < blockMfmas[0]
-    assert int(next(m for i, m in mfmas if i == firstMod).group(7)) == 4
-    assert "start-parity byte fix-up" not in src
+    sc, _ = _scale_path(src, "MXSA")
+    reads = sc.reads(body)
+    # two pair dwords through one address register, the mod tile's dword through its own, at the wave's base
+    assert [i for _, _, _, i in reads] == [0, 1, None], reads
+    assert reads[0][2] == reads[1][2] == sc.pairAddr and reads[2][2] == sc.modAddr != sc.pairAddr
+    assert re.search(r"^ds_read_b32 %s, %s offset:0\b" % (reads[2][1], sc.modAddr), body, re.M)
+    pairRegs, modReg = [reads[0][1], reads[1][1]], reads[2][1]
+    assert _mod_fixups(body, "MXSA") == [(modReg,) * 3], "one self-permute, on the mod tile's register"
+    assert not _fixups(src, "MXSA")
+    # ... in front of the first MFMA that uses the mod tile (tile 4, in a later partition), not at the loop top
+    fixAt = sc.fixes(body)[0][0]
+    mfmas = sc.mfmas(body)
+    firstUse = _first_use(sc, body)
+    assert mfmas[0].pos < fixAt < firstUse[modReg][0] and firstUse[modReg][1] == 4
     # even operand rule for the pair part, byte 0 of its own register for the mod tile
-    regOf = {0: reads[0][0], 1: reads[0][0], 2: reads[1][0], 3: reads[1][0], 4: reads[2][0]}
+    regOf = {0: pairRegs[0], 1: pairRegs[0], 2: pairRegs[1], 3: pairRegs[1], 4: modReg}
     seen = set()
-    for m in _MFMA.finditer(body):
-        a = int(m.group(7))
-        assert m.group(1) == regOf[a] and m.group(3) == str(a % 2)
+    for m in mfmas:
+        reg, sel, _, a = m.scale("MXSA")
+        assert reg == regOf[a] and sel == a % 2
         seen.add(a)
     assert seen == set(range(5))
-    # the fix-up count follows the reads in every region; none in the body that reads no scales
+    # the fix-up count follows the mod tile's reads in every region; none in the body that reads no scales
     for name, text in regions.items():
-        nRead = len(re.findall(r"// scaleMXSA\[modtile,", text))
-        assert len(re.findall(r"// scaleMXSA\[modtile\]: byte fix-up", text)) == nRead, name
-    assert not re.search(r"// scaleMXSA\[modtile", regions["MAINLOOP_C1"])
+        nRead = len([r for r in sc.reads(text) if r[3] is None])
+        assert len(sc.fixes(text)) == nRead, name
+    assert not sc.reads(regions["MAINLOOP_C1"]) and not sc.fixes(regions["MAINLOOP_C1"])
     # global read: the last strip register is per wave; guards count rows in slot order
-    assert "A: mod tile strip = W*(n-1) - p*(n-2) tiles past the partition's first row" in src
-    assert "remainder = valid rows of this wave in slot order" in src
+    assert _gr_follows_ownership(src, "MXSA", 2, 5)
+    assert _guard_counts_slots(src, "MXSA", 5)
     # the even N dimension is untouched
-    assert "B: mod tile strip" not in src and "validN_wave = valid columns of this wave in slot order" not in src
+    assert not _uses_mod_tile(src, "MXSB") and not _gr_follows_ownership(src, "MXSB", 2, 4) and not _guard_counts_slots(src, "MXSB", 4)
 
 
 def test_single_wave_dimension_takes_perm(_gp_gfx950, gfx950_iim, assembler):
     # one wave in the odd dimension: fix-ups on every pair register, no mod tile
     src = _emit(gfx950_iim, assembler, _ODD_M5_1W)
-    assert _fixups(src, "MXSA") and "scaleMXSA[modtile" not in src
-    assert {w for w, _, _ in _scale_reads(src, "MXSA")} == {"group"}
+    assert _fixups(src, "MXSA") and not _uses_mod_tile(src, "MXSA")
+    assert [i for i, _ in _scale_reads(src, "MXSA")] == [0, 1, 2]
     # M on one wave, N on two: "perm" on M next to "modtile" on N
     src = _emit(gfx950_iim, assembler, [16, 16, 128, 1, 1, 5, 5, 1, 2])
-    assert _fixups(src, "MXSA") and "scaleMXSB[modtile" in src and not _fixups(src, "MXSB")
+    assert _fixups(src, "MXSA") and _uses_mod_tile(src, "MXSB") and _mod_fixups(src, "MXSB")
     # several waves: "modtile"
     src = _emit(gfx950_iim, assembler, _ODD_M5_2W)
-    assert "scaleMXSA[modtile" in src and not _fixups(src, "MXSA")
+    assert _uses_mod_tile(src, "MXSA") and _mod_fixups(src, "MXSA")
 
 
 def test_one_tile_dimension_takes_the_one_register_perm(_gp_gfx950, gfx950_iim, assembler):
@@ -688,7 +830,7 @@ def test_one_tile_dimension_takes_the_one_register_perm(_gp_gfx950, gfx950_iim, 
         assert fixes and all(dst == src0 == src1 for _, dst, src0, src1, _sel in fixes), mi
     # one tile in M, "modtile" in N (two waves of 9 tiles)
     src = _emit(gfx950_iim, assembler, [16, 16, 128, 1, 1, 1, 9, 2, 2])
-    assert _fixups(src, "MXSA") and "scaleMXSB[modtile" in src
+    assert _fixups(src, "MXSA") and _uses_mod_tile(src, "MXSB")
 
 
 def test_modtile_is_an_error_when_the_schedule_cannot_serve_it(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
@@ -714,14 +856,14 @@ def test_modtile_is_an_error_when_the_schedule_cannot_serve_it(_gp_gfx950, gfx95
     assert bodies == [("modtile", None)], "one generation pass, with the decided scheme"
     # the same kernel is fine with the real schedule
     src = _emit(gfx950_iim, assembler, _ODD_M7_2W, **_DU256)
-    assert "scaleMXSA[modtile]: byte fix-up" in src
+    assert _mod_fixups(src, "MXSA")
     assert bodies[1:] == [("modtile", None)]
 
 
 def test_single_wave_partitioned_dimension_takes_perm(_gp_gfx950, gfx950_iim, assembler):
     # a single-wave dimension the single-period schedule reads in pieces: "perm", with the dimension cut at an even tile
     src = _emit(gfx950_iim, assembler, [16, 16, 128, 1, 1, 11, 4, 1, 2], **_DU256)
-    assert _fixups(src, "MXSA") and {w for w, _, _ in _scale_reads(src, "MXSA")} == {"group"}
+    assert _fixups(src, "MXSA") and not _uses_mod_tile(src, "MXSA")
 
 
 def test_modtile_needs_the_global_read_path_that_remaps_the_rows(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
@@ -816,19 +958,26 @@ def test_modtile_other_destinations(_gp_gfx950, gfx950_iim, assembler, monkeypat
     for mi, tcs in ((_ODD_M5_2W, ["MXSA"]), ([16, 16, 128, 1, 1, 4, 5, 2, 2], ["MXSB"]), (_BOTH_ODD_2W, ["MXSA", "MXSB"])):
         src = e(mi, ProblemType=pt)
         body = _regions(src)["MAINLOOP_C0"]
-        for tc in tcs:
-            reads = re.findall(r"ds_read_b32 (v\d+), (v\d+) offset:(\d+)\s*// scale%s\[(group\d|modtile)," % tc, body)
-            assert [r[3] for r in reads] == ["group0", "group1", "modtile"], reads
-            assert len(re.findall(r"v_perm_b32 .*// scale%s\[modtile\]" % tc, body)) == 1
-        assert "start-parity byte fix-up" not in src
-        # the global read follows the ownership ...
-        assert ("A: mod tile strip" in src) == ("MXSA" in tcs) and ("B: mod tile strip" in src) == ("MXSB" in tcs)
+        for tc in ("MXSA", "MXSB"):
+            sc, _ = _scale_path(src, tc)
+            if tc in tcs:
+                assert [i for _, _, _, i in sc.reads(body)] == [0, 1, None]
+                assert len(_mod_fixups(body, tc)) == 1
+            # the global read follows the ownership of exactly the "modtile" dimensions
+            assert _gr_follows_ownership(src, tc, 2, 5 if tc in tcs else 4) == (tc in tcs)
+            assert not _fixups(src, tc)
         if "MXSA" in tcs and dest == "s":
             # ... and the float32 element stores of the last M slot are moved onto the wave's mod tile and back
-            assert src.count("address of the wave's mod tile") == src.count("back to the pair part's address") > 0
+            post = src[src.index("Start of post-loop code"):]
+            held = {reg for reg, what, _ in _dist_entries(post, 2, 5) if what == "rows"}
+            scaled = set(re.findall(r"^s_mul_i32 (s\d+), (?:%s), \d+\b" % "|".join(sorted(held)), post, re.M))
+            assert [a for a, sreg in _address_moves(post) if sreg in scaled | held]
     # the loop is the bf16 kernel's: same scale reads and fix-ups
-    fix = lambda text: re.findall(r"// (scaleMXS[AB]\[(?:group\d|modtile)[^\n]*)", _regions(text)["MAINLOOP_C0"])
-    assert fix(e(_BOTH_ODD_2W, ProblemType=pt)) == fix(e(_BOTH_ODD_2W))
+    def loop(src):
+        body = _regions(src)["MAINLOOP_C0"]
+        return [(tc, [r[1:] for r in sc.reads(body)], [f[1:] for f in sc.fixes(body)])
+                for tc in ("MXSA", "MXSB") for sc in [_scale_path(src, tc)[0]]]
+    assert loop(e(_BOTH_ODD_2W, ProblemType=pt)) == loop(e(_BOTH_ODD_2W))
 
 
 # ---------------------------------------------------------------------------
@@ -893,7 +1042,7 @@ def _vector_problem_type(vectors):
 def test_modtile_on_m_generates_with_epilogue_vectors(_gp_gfx950, gfx950_iim, assembler, vectors):
     """A kernel with "modtile" on M is generated whatever the direction of its epilogue vectors."""
     src = _emit(gfx950_iim, assembler, _ODD_M5_2W, ProblemType=_vector_problem_type(vectors))
-    assert "scaleMXSA[modtile" in src
+    assert _uses_mod_tile(src, "MXSA")
 
 
 @pytest.mark.parametrize("mi", [_ODD_N5_2W, _BOTH_ODD_2W])
@@ -911,15 +1060,17 @@ def test_modtile_on_n_with_a_vector_along_n_is_rejected(_gp_gfx950, gfx950_iim, 
 def test_modtile_on_n_generates_with_vectors_along_m(_gp_gfx950, gfx950_iim, assembler):
     pt = _vector_problem_type(_VECTORS_M)
     for mi in (_ODD_N5_2W, _BOTH_ODD_2W):
-        assert "scaleMXSB[modtile" in _emit(gfx950_iim, assembler, mi, ProblemType=pt)
+        assert _uses_mod_tile(_emit(gfx950_iim, assembler, mi, ProblemType=pt), "MXSB")
 
 
 def test_modtile_single_period(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     src = _emit(gfx950_iim, assembler, _ODD_M7_2W, **_DU256)
-    assert "scaleMXSA[modtile]: byte fix-up" in src
+    assert _mod_fixups(src, "MXSA")
     # M partitioned (MT352x128): the cut is at an even tile and only the piece with the mod tile is fixed up
     part = _emit(gfx950_iim, assembler, [16, 16, 128, 1, 1, 11, 4, 2, 2], **_DU256)
-    assert "scaleMXSA[modtile]: byte fix-up" in part
+    body = _regions(part)["MAINLOOP_C0"]
+    sc, _ = _scale_path(part, "MXSA")
+    assert len(sc.fixes(body)) == len([r for r in sc.reads(body) if r[3] is None]) >= 1
 
 
 def _only_piece_lists_fit(m):
@@ -974,20 +1125,19 @@ def test_modtile_single_period_cut_below_half(_gp_gfx950, gfx950_iim, assembler,
         if pieceList:
             _only_piece_lists_fit(m)
         src = _emit(gfx950_iim, assembler, mi, **_DU256)
-    assert "start-parity byte fix-up" not in src
-    assert "scaleMXSA[modtile]: byte fix-up" in src and "scaleMXSB[modtile]: byte fix-up" in src
+    assert not _fixups(src, "MXSA") and not _fixups(src, "MXSB")
+    assert _mod_fixups(src, "MXSA") and _mod_fixups(src, "MXSB")
     body = _regions(src)["MAINLOOP_C0"]
     # two read events, whatever the cut (8 + 5 or 6 + 7): six pair dwords and the mod tile in all
-    reads = re.findall(r"// scale%s\[(group\d|modtile),K=0\]" % tc, body)
-    assert sorted(reads) == sorted(["group0", "group1", "group2", "group3", "group4", "group5", "modtile"]), reads
-    assert len(re.findall(r"v_perm_b32 .*// scale%s\[modtile\]" % tc, body)) == 1
+    sc, _ = _scale_path(src, tc)
+    reads = sc.reads(body)
+    assert sorted(i for _, _, _, i in reads if i is not None) == [0, 1, 2, 3, 4, 5] and len(reads) == 7
+    assert len(sc.fixes(body)) == 1
 
 
 # ---------------------------------------------------------------------------
 # "modtile" store epilogue: the mod tile's per-wave distance
 
-_MOD_SERIAL = "mod tile: this wave's first Serial"
-_MOD_ENTRY = re.compile(r"s_sub_u32 (s\d+), \d+, \1\s*// mod tile distance: .*, in (rows|columns) \(held for this store arm\)")
 _SGPR_WRITE = re.compile(r"^\s*(?:s_(?!cmp|cbranch|branch|bitcmp|setpc|waitcnt|nop|barrier|endpgm)\w+|v_readfirstlane_b32) (s\d+),", re.M)
 
 
@@ -1001,34 +1151,32 @@ def test_modtile_distance_is_computed_once_per_store_arm(_gp_gfx950, gfx950_iim,
     post = src[src.index("Start of post-loop code"):]
     armsWithEntry = 0
     for arm in _store_arms(src):
-        entries = [(m.group(1), m.group(2), m.end()) for m in _MOD_ENTRY.finditer(arm)]
-        # nothing outside the entry reads Serial for the distance
-        assert arm.count(_MOD_SERIAL) == len(entries)
+        entries = _dist_entries(arm, 2, 5)
         if not entries:
-            assert "the wave's mod tile" not in arm, "an arm that addresses the mod tile computes its distance"
             continue
         armsWithEntry += 1
         assert sorted(e[1] for e in entries) == sorted(set(e[1] for e in entries)), "once per dimension"
         assert set(e[1] for e in entries) <= set(dims)
         assert len({e[0] for e in entries}) == len(entries), "one sgpr per dimension"
         for reg, _, end in entries:
-            uses = [m.end() for m in re.finditer(r"[ ,]%s\b[^\n]*// [^\n]*mod tile" % reg, arm[end:])]
+            # the register is held from its entry on: it is read (scaled by a byte width, or added to a
+            # coordinate or address as it is) before anything writes it again
+            rewrite = next((m.start() for m in _SGPR_WRITE.finditer(arm[end:]) if m.group(1) == reg), len(arm) - end)
+            held = arm[end:end + rewrite]
+            uses = re.findall(r"^(?:s_mul_i32 s\d+, %s, \d+|v_(?:add|sub)_u32 (v\d+), \1, %s)\b" % (reg, reg), held, re.M)
             assert uses, "an entry is only emitted for an arm that uses it"
-            # the register is held: nothing writes it between its entry and its last use
-            held = arm[end:end + uses[-1]]
-            assert reg not in [m.group(1) for m in _SGPR_WRITE.finditer(held)], reg
     assert armsWithEntry >= 2, "edge and non-edge arms"
-    assert post.count(_MOD_SERIAL) == len(_MOD_ENTRY.findall(post))
-    # the uses scale the held distance instead of recomputing it
-    assert "mod tile distance * 4" in post                       # bias / ScaleAlphaVec / D addresses
-    assert not re.search(r"// mod tile: \(W-1\)\*\(n-1\) - w\*\(n-2\) tiles past", post)
+    assert len(_dist_entries(post, 2, 5)) == sum(len(_dist_entries(arm, 2, 5)) for arm in _store_arms(src)), "only at a store arm's entry"
+    # the uses scale the held distance instead of recomputing it: bias / ScaleAlphaVec / D addresses take 4 bytes per row
+    held = {reg for reg, what, _ in _dist_entries(post, 2, 5) if what == "rows"}
+    assert re.search(r"^s_mul_i32 s\d+, (?:%s), 4\b" % "|".join(sorted(held)), post, re.M)
 
 
 def test_modtile_distance_sgpr_over_budget_is_an_error(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
     """The held distance is the only form: a store arm that cannot spare the sgpr fails the kernel."""
     import tensilelite.KernelWriterAssembly as KWA
     hoisted = _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
-    assert "held for this store arm" in hoisted
+    assert _dist_entries(hoisted, 2, 5)
 
     # Every sgpr up to the cap is in use when a store arm asks for the distance
     # register: holding it grows the pool past MaxSgpr.
@@ -1097,7 +1245,7 @@ def test_modtile_distance_hold_is_taken_before_the_batches_are_sized(_gp_gfx950,
     with pytest.raises(SSE.OddScaleSchemeError, match='"modtile" on dimension 1: holding the mod-tile distance for a store arm needs'):
         _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
     monkeypatch.setattr(KWA.KernelWriterAssembly, "modTileDistHold", leave(2))
-    assert "held for this store arm" in _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
+    assert _dist_entries(_emit(gfx950_iim, assembler, _BOTH_ODD_2W), 2, 5)
 
 
 def test_modtile_distance_is_not_available_outside_a_store_arm(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
@@ -1109,7 +1257,12 @@ def test_modtile_distance_is_not_available_outside_a_store_arm(_gp_gfx950, gfx95
 
 
 def test_perm_kernel_holds_no_mod_tile_distance(_gp_gfx950, gfx950_iim, assembler):
-    assert "mod tile" not in _emit(gfx950_iim, assembler, _BOTH_ODD_1W)
+    src = _emit(gfx950_iim, assembler, _BOTH_ODD_1W)
+    assert not _uses_mod_tile(src, "MXSA") and not _uses_mod_tile(src, "MXSB")
+    # nothing reads the wave's Serial into an sgpr for a distance, whatever its constants
+    post = src[src.index("Start of post-loop code"):]
+    assert not re.search(r"^v_readfirstlane_b32 (s\d+), v\[vgprSerial\][^\n]*\ns_lshr_b32 \1, \1, \d+\b[^\n]*\n(?:s_and_b32[^\n]*\n)?s_mul_i32 \1, \1, \d+\b[^\n]*\ns_sub_u32 \1, \d+, \1\b",
+                         post, re.M)
 
 
 # ---------------------------------------------------------------------------
@@ -1226,8 +1379,9 @@ def test_odd_dimension_has_one_scale_register_per_pair(_gp_gfx950, gfx950_iim, a
     assert got == peaks
     # every register the reads fill is an MFMA operand: none is idle
     body = _regions(src)["MAINLOOP_C0"]
-    filled = set(re.findall(r"ds_read_b32 (v\d+), v\d+ offset:\d+\s*// scaleMXSA\[", body))
-    used = {m.group(1) for m in _MFMA.finditer(body)}
+    sc, _ = _scale_path(src, "MXSA")
+    filled = {dst for _, dst, _, _ in sc.reads(body)}
+    used = {m.sa for m in sc.mfmas(body)}
     assert len(filled) == peaks["SA"] and filled <= used
 
 
@@ -1237,7 +1391,7 @@ def test_piece_end_keeps_a_register_for_the_group_behind_it(_gp_gfx950, gfx950_i
     seen = []
     real = LS.LogicalScheduler.allocVgprTiles
     def alloc(self, *args, **kwargs):
-        seen.append((self.config.partitionSizeM, sorted(self._scale_piece_end_tiles("SA")),
+        seen.append((self.config.partitionSizeM, sorted(self.config.scalePieceEndTiles("SA")),
                      sorted({self._reg_tile("SA", t) for t in range(self.config.numMFMATilesM)})))
         return real(self, *args, **kwargs)
     monkeypatch.setattr(LS.LogicalScheduler, "allocVgprTiles", alloc)
@@ -1277,3 +1431,128 @@ def test_refused_solution_names_the_reason(_gp_gfx950, gfx950_iim, assembler, ca
     sol = Solution(params, True, True, False, assembler, gfx950_iim)
     assert not sol["Valid"]
     assert "odd MIWaveTile=[5, 4] MX scale: dimension 0 has 5 tiles on 2 waves" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Store arms of a "modtile" kernel: epilogue vectors, beta, Stream-K, and the
+# writer after a kernel that failed
+# ---------------------------------------------------------------------------
+def _moves_with(text, mnemonic):
+    """Address vgprs moved onto a mod tile and back around an instruction that starts with `mnemonic`."""
+    return [m.group(1) for m in re.finditer(
+        r"^v_add_u32 (v\d+), \1, (s\d+)\b[^\n]*\n((?:(?!v_add_u32 \1, \1,)[^\n]*\n)*?)v_sub_u32 \1, \1, \2\b", text, re.M)
+        if re.search(r"^%s" % mnemonic, m.group(3), re.M)]
+
+
+@pytest.mark.parametrize("vectors,loads", [({}, 0), ({"UseBias": 1}, 1), ({"UseScaleAlphaVec": 1}, 1), (_VECTORS_M, 2)])
+def test_modtile_vector_loads_address_the_mod_tile(_gp_gfx950, gfx950_iim, assembler, vectors, loads):
+    """Bias and ScaleAlphaVec along M sit in LDS by row: the load for a wave's mod tile is moved by its distance and back."""
+    src = _emit(gfx950_iim, assembler, _ODD_M5_2W, ProblemType=_vector_problem_type(vectors))
+    arms = _store_arms(src)
+    perArm = [len(_moves_with(arm, "ds_read_")) for arm in arms]
+    # in an arm that holds the row distance, every mod-tile element loads each of its vectors through a moved address
+    withDist = [n for arm, n in zip(arms, perArm) if any(what == "rows" for _, what, _ in _dist_entries(arm, 2, 5))]
+    assert withDist or not loads
+    if loads:
+        assert max(perArm) > 0 and all(n % loads == 0 for n in perArm), perArm
+        assert any(n >= loads for n in withDist)
+    else:
+        assert not any(perArm)
+    # an arm without the distance moves nothing
+    assert not [n for arm, n in zip(arms, perArm) if n and not _dist_entries(arm, 2, 5)]
+
+
+def test_modtile_beta_arm_loads_c_at_the_mod_tile(_gp_gfx950, gfx950_iim, assembler):
+    """The float32 store of the last M slot and the load of C for it (beta) go to the wave's mod tile."""
+    src = _emit(gfx950_iim, assembler, _ODD_M5_2W, ProblemType=_problem_type("s"))
+    arms = _store_arms(src)
+    stores = [len(_moves_with(arm, "buffer_store_")) for arm in arms]
+    loads = [len(_moves_with(arm, "buffer_load_")) for arm in arms]
+    assert any(stores), "the element stores of D"
+    assert any(loads) and not all(loads), "C is loaded in the beta arms only"
+    assert all(s_ > 0 for s_, l_ in zip(stores, loads) if l_), "an arm that loads C at the mod tile stores D there"
+    # without beta nothing loads C
+    noBeta = _emit(gfx950_iim, assembler, _ODD_M5_2W, ProblemType=dict(_problem_type("s"), UseBeta=False))
+    assert not any(_moves_with(arm, "buffer_load_") for arm in _store_arms(noBeta))
+
+
+def test_stream_k_kernel_with_an_odd_dimension(_gp_gfx950, gfx950_iim, assembler):
+    """Stream-K arms of a "modtile" kernel: the partials are staged by absolute register index, and the arms hold the distance."""
+    even = [16, 16, 128, 1, 1, 4, 4, 2, 2]
+    for over in ({"StreamK": 3}, {"StreamK": 3, "PrefetchAcrossPersistent": 1}):
+        src = _emit(gfx950_iim, assembler, _ODD_M5_2W, **over)
+        ref = _emit(gfx950_iim, assembler, even, **over)
+        assert len(_store_arms(src)) == len(_store_arms(ref)) > len(_store_arms(_emit(gfx950_iim, assembler, _ODD_M5_2W)))
+        # the staging registers of the partials are named from ValuC base 0 (Components/StreamK.py,
+        # _partialsStagingUnbiased) for the kernel with an odd scale dimension, and only for it
+        assert len(re.findall(r"^\.set vgprValuC, 0\b", src, re.M)) == 1
+        assert not re.findall(r"^\.set vgprValuC, 0\b", ref, re.M)
+        # the loop is the plain kernel's scheme
+        assert _uses_mod_tile(src, "MXSA") and _mod_fixups(_regions(src)["MAINLOOP_C0"], "MXSA")
+        # every arm that addresses a mod tile computes the distance at its entry, once
+        post = src[src.index("Start of post-loop code"):]
+        perArm = [_dist_entries(arm, 2, 5) for arm in _store_arms(src)]
+        assert sum(len(e) for e in perArm) == len(_dist_entries(post, 2, 5)) >= 2
+        assert all(len(e) <= 1 for e in perArm)
+        assert not _dist_entries(ref, 2, 5)
+
+
+def _generate_on(writer, gfx950_iim, assembler, mi, **over):
+    """processKernelSource of one kernel on a given kernel writer (as _emit does on a fresh one)."""
+    import shutil
+    import rocisa
+    from tensilelite.Toolchain.Validators import validateToolchain
+    from tensilelite.create_library.run import generateKernelObjectsFromSolutions, processKernelSource
+    cxx = validateToolchain("amdclang++")
+    if not cxx or not shutil.which(cxx):
+        pytest.skip("gfx950 assembly toolchain (amdclang++) unavailable")
+    sol = _solve(gfx950_iim, assembler, mi, **over)
+    assert sol["Valid"]
+    kernel = next(iter(generateKernelObjectsFromSolutions([sol])))
+    ri = rocisa.rocIsa.getInstance()
+    ri.init(tuple(kernel["ISA"]), shutil.which(cxx))
+    ri.setKernel(tuple(kernel["ISA"]), kernel["WavefrontSize"])
+    kernel["BaseName"] = "odd_mxfp8_probe"
+    res = processKernelSource(writer, ri.getData(), ri.getOutputOptions(), False, kernel)
+    return res.err, (res.src.decode(errors="replace") if isinstance(res.src, (bytes, bytearray)) else res.src)
+
+
+@pytest.mark.parametrize("failure", ["scheme error", "runtime error"])
+def test_writer_is_reusable_after_a_failed_kernel(_gp_gfx950, gfx950_iim, assembler, monkeypatch, failure):
+    """A kernel that fails in the middle of a store arm leaves nothing behind: the same writer generates the next kernels as a fresh one does."""
+    import tensilelite.KernelWriterAssembly as KWA
+    from tensilelite.Common.Types import DebugConfig
+    f32 = _problem_type("s")
+    kernels = [(_BOTH_ODD_2W, {"ProblemType": f32}), (_ODD_M5_1W, {}), ([16, 16, 128, 1, 1, 4, 4, 2, 2], {}),
+               (_ODD_M7_2W, _DU256), (_BOTH_ODD_2W, {})]
+    fresh = []
+    for mi, over in kernels:
+        err, src = _generate_on(KWA.KernelWriterAssembly(assembler, DebugConfig()), gfx950_iim, assembler, mi, **over)
+        assert err == 0
+        fresh.append(src)
+
+    writer = KWA.KernelWriterAssembly(assembler, DebugConfig())
+    assert _generate_on(writer, gfx950_iim, assembler, kernels[0][0], **kernels[0][1]) == (0, fresh[0])
+    # fail in the middle of the epilogue: the third use of a held distance, an sgpr and a scratch checked out
+    real = KWA.KernelWriterAssembly.modTileDistScaled
+    calls = []
+    def failing(self, module, kernel, dim, unit, tmpS):
+        calls.append(dim)
+        if len(calls) == 3:
+            if failure == "scheme error":
+                raise SSE.OddScaleSchemeError("injected")
+            raise RuntimeError("injected")
+        return real(self, module, kernel, dim, unit, tmpS)
+    with monkeypatch.context() as m:
+        m.setattr(KWA.KernelWriterAssembly, "modTileDistScaled", failing)
+        if failure == "scheme error":
+            with pytest.raises(SSE.OddScaleSchemeError, match="injected"):
+                _generate_on(writer, gfx950_iim, assembler, kernels[0][0], **kernels[0][1])
+        else:
+            # the kernel writer turns a RuntimeError into an error code and no source
+            assert _generate_on(writer, gfx950_iim, assembler, kernels[0][0], **kernels[0][1]) == (-2, "")
+    assert len(calls) == 3
+    assert writer.states.modTileDist, "the failed kernel left its store arm open"
+    # the same writer afterwards: every kernel as from a fresh writer, the failed one included
+    for (mi, over), ref in zip(kernels, fresh):
+        assert _generate_on(writer, gfx950_iim, assembler, mi, **over) == (0, ref)

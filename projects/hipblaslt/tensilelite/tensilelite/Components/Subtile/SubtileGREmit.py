@@ -692,7 +692,8 @@ def _grComputeSubtileOffsets_legacy(writer, module, tileInfo):
       # same register.
       numWaves, waveTiles = modTile
       mmaRows = int(tileInfo.mmaTileShape[0])
-      from .SubtileScaleEmit import modTileRequire
+      from .SubtileScaleEmit import modTileDistance, modTileRequire
+      distBase, distPerWave = modTileDistance(numWaves, waveTiles)
       modTileRequire(writer, rl.is_sgpr and rowOffset == mmaRows and regId == waveTiles - 1 and tileInfo.loadRatioGR <= 1.0,
                      "the global read of %s needs one strip offset per tile, in an sgpr (strip %u of %u, %u rows, load ratio %s, %s)"
                      % (tc, regId, waveTiles, rowOffset, tileInfo.loadRatioGR, "sgpr" if rl.is_sgpr else "vgpr"))
@@ -701,9 +702,9 @@ def _grComputeSubtileOffsets_legacy(writer, module, tileInfo):
       stmp = writer.sgprPool.checkOut(1, tag="_grComputeSubtileOffsets_legacy_modTile")
       module.add(VReadfirstlaneB32(dst=sgpr(stmp), src=vgpr("Serial"), comment="%s: this wave's first Serial"%tc))
       module.add(SLShiftRightB32(dst=sgpr(stmp), src=sgpr(stmp), shiftHex=hex(shift), comment="%s: LDS partition p of this wave"%tc))
-      module.add(SMulI32(dst=sgpr(stmp), src0=sgpr(stmp), src1=hex(int((waveTiles - 2) * mmaRows * tileInfo.bpe)),
+      module.add(SMulI32(dst=sgpr(stmp), src0=sgpr(stmp), src1=hex(int(distPerWave * mmaRows * tileInfo.bpe)),
                          comment="%s: p * (n-2) tiles"%tc))
-      module.add(SSubU32(dst=sgpr(stmp), src0=hex(int(numWaves * (waveTiles - 1) * mmaRows * tileInfo.bpe)), src1=sgpr(stmp),
+      module.add(SSubU32(dst=sgpr(stmp), src0=hex(int((distBase + waveTiles - 1) * mmaRows * tileInfo.bpe)), src1=sgpr(stmp),
                          comment="%s: mod tile strip = W*(n-1) - p*(n-2) tiles past the partition's first row"%tc))
       for reg in rl:
         module.add(SMulI32(dst=sgpr(reg), src0=sgpr(stmp), src1=sgpr(strideRef), comment="%s: mod tile rows offset, %u"%(tc, regId)))

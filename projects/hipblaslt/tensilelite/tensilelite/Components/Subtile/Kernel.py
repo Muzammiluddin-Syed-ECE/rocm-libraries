@@ -128,6 +128,7 @@ from .SubtileScaleEmit import (
     globalReadDoScaleSubtile, localReadDoScaleSubtile,
     globalReadScalePtrUpdates, globalReadScaleSwizzledDTLInitCommonSgpr,
     emitSubtileScaleDsRead,
+    SCALE_SUBTILES_PER_GROUP,
 )
 
 class ABGRTile:
@@ -1600,11 +1601,11 @@ def mainLoop(writer, kernel):
       if t_ in scaleModeOf and any(c[idx_] != full_ for c in candidates):
         cutDim = (t_, idx_)
         other_ = candidates[0][1 - idx_]
-        sizes_ = [full_] + [s_ for s_ in range(full_ - 1, 0, -1) if s_ % 2 == 0 and 2 * s_ >= full_]
-        step_ = max(2, int(gr_.mn))
+        sizes_ = [full_] + [s_ for s_ in range(full_ - 1, 0, -1) if s_ % SCALE_SUBTILES_PER_GROUP == 0 and 2 * s_ >= full_]
+        step_ = max(SCALE_SUBTILES_PER_GROUP, int(gr_.mn))
         for s_ in range(full_ - 1, 1, -1):
           rest_ = full_ - 2 * s_
-          if s_ % step_ == 0 and s_ % 2 == 0 and 0 < 2 * rest_ < s_:
+          if s_ % step_ == 0 and s_ % SCALE_SUBTILES_PER_GROUP == 0 and 0 < 2 * rest_ < s_:
             sizes_.append([s_, s_ + rest_])
         candidates = [((s_, other_) if idx_ == 0 else (other_, s_)) for s_ in sizes_]
 

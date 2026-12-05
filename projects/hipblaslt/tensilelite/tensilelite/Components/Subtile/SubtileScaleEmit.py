@@ -70,6 +70,9 @@ from .SubtileGeometry import GRTag_TLU1
 # predicate (oddScaleSchemeRefusal); a kernel whose schedule or registers
 # cannot serve its scheme is an error (OddScaleSchemeError), never another
 # scheme.
+# A scale group packs this many adjacent subtiles into each scale dword, so it
+# is also the byte distance between consecutive K-phases within that dword.
+SCALE_SUBTILES_PER_GROUP = 2
 SCALE_PERM_SEL_IDENTITY = 0x03020100
 SCALE_PERM_SEL_DELTA = 0x03010301
 
@@ -91,11 +94,6 @@ def modTileRequire(writer, condition, what: str):
   """
   if not condition:
     raise OddScaleSchemeError("%s: \"modtile\": %s" % (writer.states.kernelName, what))
-
-
-def scalePermSelector(parity: int) -> int:
-  """v_perm_b32 selector of the "perm" fix-up for start parity 0 or 1."""
-  return SCALE_PERM_SEL_IDENTITY + parity * SCALE_PERM_SEL_DELTA
 
 
 def _modTileDestination(destDataType) -> bool:
@@ -158,7 +156,7 @@ def _modTileRefusal(kernel, dim: int):
 def isOddScaleDim(kernel, dim: int) -> bool:
   """Is dimension dim (0 = M/A, 1 = N/B) an MX scale dimension of a subtile kernel with an odd per-wave tile count?"""
   return bool(kernel.get("UseSubtileImpl")) and bool(kernel["ProblemType"].get("MXBlock%s" % "AB"[dim], 0)) \
-      and int(kernel["MIWaveTile"][dim]) % 2 == 1
+      and int(kernel["MIWaveTile"][dim]) % SCALE_SUBTILES_PER_GROUP == 1
 
 
 def _oddScaleRule(kernel, dim: int) -> str:
@@ -223,26 +221,34 @@ def modTileDim(writer, dim: int):
   return int(states.kernel["MIWaveGroup"][dim]), int(states.kernel["MIWaveTile"][dim])
 
 
+def modTileDistance(waves: int, waveTiles: int) -> tuple:
+  """(c, k): the mod tile of wave w lies c - w*k tiles past "the wave's pair-part base + the last slot's static offset".
+
+  Wave w owns tiles w*(n-1) .. w*(n-1)+n-2 and the mod tile W*(n-1)+w; its
+  last slot is addressed at w*(n-1) + (n-1).  The difference is
+  (W-1)*(n-1) - w*(n-2).  Every address of a mod tile is built from this: the
+  store arm's held distance (KernelWriterAssembly.modTileDistSgpr), the
+  single-tile store (GlobalWriteBatch) and, with the slot offset n-1 added,
+  the global read's strip offset (SubtileGREmit).
+  """
+  return (waves - 1) * (waveTiles - 1), waveTiles - 2
+
+
+def isModSlot(writer, dim: int, coordOffset: int) -> bool:
+  """Is the slot at static offset coordOffset (rows for dim 0, columns for dim 1) of a wave its mod tile?
+
+  The mod tile is the wave's last slot along a "modtile" dimension.
+  """
+  mod = modTileDim(writer, dim)
+  if mod is None:
+    return False
+  kernel = writer.states.kernel
+  return coordOffset // kernel["MatrixInstM" if dim == 0 else "MatrixInstN"] == mod[1] - 1
+
+
 def hasOddScaleDim(writer) -> bool:
   """Does the kernel being written have an odd MX scale dimension (one with a scheme)?"""
   return any(scheme is not None for scheme in getattr(writer.states, "oddScaleScheme", (None, None)))
-
-
-def modTileOwnedTiles(waves: int, waveTiles: int, wave: int):
-  """Macrotile tile indices wave `wave` owns, in slot order (pair part, then the mod tile)."""
-  return [wave * (waveTiles - 1) + i for i in range(waveTiles - 1)] + [waves * (waveTiles - 1) + wave]
-
-
-def modTileValidRows(waves: int, waveTiles: int, wave: int, valid: int, tileRows: int = 16) -> int:
-  """Rows of a wave's slots that are in range when `valid` rows of the macrotile are, counted in slot order.
-
-  Slot validity is monotonic (the mod tiles lie behind every pair tile), so
-  one count per wave serves the guards and exec masks exactly as the
-  contiguous ownership's count does.
-  """
-  pair = min(max(valid - wave * (waveTiles - 1) * tileRows, 0), (waveTiles - 1) * tileRows)
-  mod = min(max(valid - (waves * (waveTiles - 1) + wave) * tileRows, 0), tileRows)
-  return pair + mod
 
 
 # ---------------------------------------------------------------------------

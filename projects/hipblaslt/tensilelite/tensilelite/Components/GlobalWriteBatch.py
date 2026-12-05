@@ -40,15 +40,14 @@ from rocisa.instruction import BufferAtomicAddF32, BufferAtomicCmpswapB32, \
   VCvtFP8toF32, VCvtI32toF32, VCvtPkBF8toF32, VCvtPkF32toBF16, VCvtPkF32toFP16, VCvtPkFP8toF32, \
   VFmaF32, VFmaF64, VFmaPKF32, VFmaMixF32, VAndB32, VLShiftLeftB32, VPermlane16SwapB32, VPermlane32SwapB32, \
   VLShiftRightB32, VMacF32, VMadMixF32, VMaxF32, VMovB32, VMovB64, VMulF32, VMulF64, \
-  VMulLOU32, VMulPKF16, VMulPKF32, VPackF16toB32, VReadfirstlaneB32, VRndneF32, VCvtBF16toFP32
+  VMulLOU32, VMulPKF16, VMulPKF32, VPackF16toB32, VReadfirstlaneB32, VRndneF32, VCvtBF16toFP32, VSubU32
 from rocisa.functions import scalarUInt32DivideAndRemainder, vectorStaticMultiply
 
 from ..Common import DataDirection, SemanticVersion, isSubtileMultiDU, \
     isMxf4SubtilePath
 from ..Common.DataType import DataType
 from ..Common.Utilities import storeCachelineAlignEnabled  # also imported from here by other modules
-from .Subtile.SubtileScaleEmit import modTileDim, modTileRequire
-from rocisa.instruction import VSubU32
+from .Subtile.SubtileScaleEmit import isModSlot, modTileDim, modTileDistance, modTileRequire
 from ..Component import GlobalWriteComponents
 from ..Component import Component
 from ..SolutionStructs import Solution
@@ -5206,11 +5205,9 @@ class GlobalWriteBatchWriter:
     """
     if dim != 0:
       return None
-    modM = modTileDim(self.parentWriter, 0)
-    if modM is None or not self.kernel.get("UseSubtileImpl") or not self.ss.optSingleColVgpr:
+    if not self.ss.optSingleColVgpr:
       return None    # the per-element (edge) form reads through the element's own coord0
-    _, waveTiles = modM
-    if addrCalc.coordOffset0 // self.kernel["MatrixInstM"] != waveTiles - 1:
+    if not isModSlot(self.parentWriter, 0, addrCalc.coordOffset0):
       return None
     tmpS = self._epilogScratchSgpr(1)
     sDelta = self.parentWriter.modTileDistScaled(module, self.kernel, 0, self.parentWriter.states.bpeCinternal, tmpS)
@@ -5494,7 +5491,7 @@ class GlobalWriteBatchWriter:
         if blockIdxM == waveTilesM - 1:
           modTileRequire(self.parentWriter, tt0 == blockIdxM, "the single-tile store of slot %u is given tile %u" % (blockIdxM, tt0))
           waveM_stride_bpe = matM * bpe
-          module.add(SMovB32(dst=sgpr(tmpS), src=(numWavesM - 1) * (waveTilesM - 1) * matM * bpe,
+          module.add(SMovB32(dst=sgpr(tmpS), src=modTileDistance(numWavesM, waveTilesM)[0] * matM * bpe,
                              comment="mod tile: (W-1)*(n-1) tiles"))
           module.add(VAddU32(dst=vgpr(vPack+2), src0=vgpr(vPack+2), src1=sgpr(tmpS),
                              comment="vaddr += mod tiles base"))
