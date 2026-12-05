@@ -20353,29 +20353,17 @@ class KernelWriterAssembly(KernelWriter):
     behind every pair tile, so the count is monotonic and the block guards and
     exec masks work on it as on the count of a contiguous wave:
       rows = min(max(valid - w*(n-1)*16, 0), (n-1)*16) + min(max(valid - (W*(n-1)+w)*16, 0), 16)
-    with valid = rows of this macrotile inside the matrix.  tmpS is scratch.
+    with valid = rows of this macrotile inside the matrix.
+
+    On entry `guard` holds valid as the subtraction "size - workgroup * macrotile"
+    just left it (SCC set when it is out of range) and tmpS the wave's index
+    w along dim; tmpS is consumed.
     """
-    mod = modTileDim(self, dim)
-    if mod is None:
-      return
-    numWaves, waveTiles = mod
-    log2WaveSize = int(log(kernel["WavefrontSize"], 2))
+    numWaves, waveTiles = modTileDim(self, dim)
     tile = kernel["MatrixInstM"] if dim == 0 else kernel["MatrixInstN"]
     pair = (waveTiles - 1) * tile
     what, whats = ("row", "rows") if dim == 0 else ("column", "columns")
     modS = self.sgprPool.checkOut(1, "subtileModTile%s" % whats.capitalize(), preventOverflow=False)
-    edgeModule.add(VReadfirstlaneB32(dst=sgpr(tmpS), src=vgpr("Serial"), comment="lane 0 serial of this wave"))
-    if dim == 0:
-      edgeModule.add(SLShiftRightB32(dst=sgpr(tmpS), src=sgpr(tmpS), shiftHex=log2WaveSize, comment="waveId"))
-      edgeModule.add(SAndB32(dst=sgpr(tmpS), src0=sgpr(tmpS), src1=kernel["MIWaveGroup"][0] - 1, comment="w = waveIdM"))
-      edgeModule.add(SMulI32(dst=sgpr(guard), src0=sgpr("WorkGroup0"), src1=kernel["MacroTile0"], comment="WG0 * MT0"))
-      edgeModule.add(SSubU32(dst=sgpr(guard), src0=sgpr("SizeI"), src1=sgpr(guard), comment="valid = SizeI - WG0*MT0"))
-    else:
-      edgeModule.add(SLShiftRightB32(dst=sgpr(tmpS), src=sgpr(tmpS),
-                                     shiftHex=log2WaveSize + int(log(kernel["MIWaveGroup"][0], 2)), comment="w = waveIdN"))
-      edgeModule.add(SMulI32(dst=sgpr(guard), src0=sgpr("WorkGroup1"), src1=kernel["MacroTile1"], comment="WG1 * MT1"))
-      edgeModule.add(SSubU32(dst=sgpr(guard), src0=self.sizeRef(kernel["ProblemType"]["Index1"]), src1=sgpr(guard),
-                             comment="valid = SizeJ - WG1*MT1"))
     edgeModule.add(SCSelectB32(dst=sgpr(guard), src0=0, src1=sgpr(guard), comment="0 if OOB"))
     edgeModule.add(SMulI32(dst=sgpr(modS), src0=sgpr(tmpS), src1=tile, comment="w * %d" % tile))
     edgeModule.add(SAddU32(dst=sgpr(modS), src0=sgpr(modS), src1=numWaves * pair,
@@ -20434,15 +20422,20 @@ class KernelWriterAssembly(KernelWriter):
     edgeModule.addComment0("M-guard: numValidD1Steps = min(ceil(max(validM-waveBase,0)/%d), MIWaveTile[0]=%d)" % (miM, kernel["MIWaveTile"][0]))
     edgeModule.add(SMulI32(dst=sgpr("SubtileMGuard"), src0=sgpr("WorkGroup0"), src1=mt0,
                            comment="WG0 * MT0"))
-    edgeModule.add(SMulI32(dst=sgpr(tmpM), src0=sgpr(tmpM), src1=waveGroupM,
-                           comment="waveBase = waveIdM * waveGroupM(%d)" % waveGroupM))
-    edgeModule.add(SAddU32(dst=sgpr(tmpM), src0=sgpr(tmpM), src1=sgpr("SubtileMGuard"),
-                           comment="totalMOffset = waveBase + WG0*MT0"))
-    edgeModule.add(SSubU32(dst=sgpr("SubtileMGuard"), src0=sgpr("SizeI"), src1=sgpr(tmpM),
-                           comment="validM_wave = SizeI - totalMOffset; SCC=1 if OOB"))
-    edgeModule.add(SCSelectB32(dst=sgpr("SubtileMGuard"), src0=0, src1=sgpr("SubtileMGuard"),
-                               comment="remainder = 0 if OOB"))
-    self._emitModTileGuard(kernel, edgeModule, 0, "SubtileMGuard", tmpM)
+    if modTileDim(self, 0) is None:
+      edgeModule.add(SMulI32(dst=sgpr(tmpM), src0=sgpr(tmpM), src1=waveGroupM,
+                             comment="waveBase = waveIdM * waveGroupM(%d)" % waveGroupM))
+      edgeModule.add(SAddU32(dst=sgpr(tmpM), src0=sgpr(tmpM), src1=sgpr("SubtileMGuard"),
+                             comment="totalMOffset = waveBase + WG0*MT0"))
+      edgeModule.add(SSubU32(dst=sgpr("SubtileMGuard"), src0=sgpr("SizeI"), src1=sgpr(tmpM),
+                             comment="validM_wave = SizeI - totalMOffset; SCC=1 if OOB"))
+      edgeModule.add(SCSelectB32(dst=sgpr("SubtileMGuard"), src0=0, src1=sgpr("SubtileMGuard"),
+                                 comment="remainder = 0 if OOB"))
+    else:
+      # "modtile": a wave's rows are not one contiguous block
+      edgeModule.add(SSubU32(dst=sgpr("SubtileMGuard"), src0=sgpr("SizeI"), src1=sgpr("SubtileMGuard"),
+                             comment="valid = SizeI - WG0*MT0; SCC=1 if OOB"))
+      self._emitModTileGuard(kernel, edgeModule, 0, "SubtileMGuard", tmpM)
     # Precompute clamped validM_wave for per-store exec mask (avoids recomputing per store)
     edgeModule.add(SMinU32(dst=sgpr(tmpM), src0=sgpr("SubtileMGuard"), src1=waveGroupM,
                            comment="validM_wave = min(remainder, waveGroupM=%d) (precomputed for exec mask)" % waveGroupM))
@@ -20464,14 +20457,16 @@ class KernelWriterAssembly(KernelWriter):
                            src0=self.sizeRef(kernel["ProblemType"]["Index1"]),
                            src1=sgpr("SubtileNGuard"),
                            comment="validN = SizeJ - WG1*MT1"))
-    if numWavesN > 1:
+    if modTileDim(self, 1) is not None:
+      # "modtile": a wave's columns are not one contiguous block (the subtraction above has left SCC)
+      self._emitModTileGuard(kernel, edgeModule, 1, "SubtileNGuard", tmpN)
+    elif numWavesN > 1:
       edgeModule.add(SMulI32(dst=sgpr(tmpN), src0=sgpr(tmpN), src1=waveGroupN,
                              comment="waveBaseN = waveIdN * waveGroupN(%d)" % waveGroupN))
       edgeModule.add(SSubU32(dst=sgpr("SubtileNGuard"), src0=sgpr("SubtileNGuard"), src1=sgpr(tmpN),
                              comment="validN - waveBaseN; SCC=1 if OOB"))
       edgeModule.add(SCSelectB32(dst=sgpr("SubtileNGuard"), src0=0, src1=sgpr("SubtileNGuard"),
                                  comment="validN_wave = 0 if OOB"))
-      self._emitModTileGuard(kernel, edgeModule, 1, "SubtileNGuard", tmpN)
     # clamped = min(validN_wave, waveGroupN); SCC=1 on borrow → keep validN_wave, else waveGroupN.
     edgeModule.add(SSubU32(dst=sgpr(tmpN), src0=sgpr("SubtileNGuard"), src1=waveGroupN,
                            comment="validN_wave - waveGroupN; SCC=1 if validN_wave < waveGroupN"))

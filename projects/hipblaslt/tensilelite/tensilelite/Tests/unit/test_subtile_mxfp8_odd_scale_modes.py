@@ -1497,6 +1497,23 @@ def test_stream_k_kernel_with_an_odd_dimension(_gp_gfx950, gfx950_iim, assembler
         assert not _dist_entries(ref, 2, 5)
 
 
+def test_modtile_guard_is_the_only_guard_of_its_dimension(_gp_gfx950, gfx950_iim, assembler):
+    """An arm computes the valid rows / columns of a "modtile" dimension once, in slot order, not after the contiguous count."""
+    src = _emit(gfx950_iim, assembler, _BOTH_ODD_2W)
+    even = _emit(gfx950_iim, assembler, [16, 16, 128, 1, 1, 4, 4, 2, 2])
+    guarded = 0
+    for text, slots in ((src, True), (even, False)):
+        for arm in _store_arms(text):
+            for tc, guard, size in (("MXSA", "M", "SizeI"), ("MXSB", "N", "SizeJ")):
+                valid = re.findall(r"^s_sub_u32 s\[sgprSubtile%sGuard\], s\[sgpr%s\], " % (guard, size), arm, re.M)
+                assert len(valid) <= 1, "the rows inside the matrix are taken once per arm"
+                assert _guard_counts_slots(arm, tc, 5) == (slots and bool(valid))
+                guarded += slots and bool(valid)
+            # one read of the wave's Serial serves both guards
+            assert len(re.findall(r"^v_readfirstlane_b32 s\d+, v\[vgprSerial\][^\n]*\ns_lshr_b32 (s\d+), \1, 6\b", arm, re.M)) <= 1 + 2 * slots
+    assert guarded >= 2
+
+
 def _generate_on(writer, gfx950_iim, assembler, mi, **over):
     """processKernelSource of one kernel on a given kernel writer (as _emit does on a fresh one)."""
     import shutil
