@@ -81,6 +81,7 @@ from .Components.LraTileAssignment import mx2dFreeOffset
 from .Components.GL2Prefetch import GL2PrefetchLoad
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.GlobalWriteBatch import GlobalWriteBatchWriter, emitFusedA2AGate
+from .Components.Subtile.SubtileScaleEmit import isModSlot, modTileDim, modTileDistance, OddScaleResourceError, OddScaleSchemeError
 from .Components.Signature import FUSED_A2A_A2AGEMM_DONE_OFFSET, FUSED_A2A_A2AGEMM_FLAG_OFFSET, \
     FUSED_A2A_CURSOR_BYTES, FUSED_A2A_DRAIN_SEND, FUSED_A2A_LINE_BYTES, FUSED_A2A_MAX_RANKS, \
     PEER_GROUP_BYTES, fusedA2AKernArgLayout
@@ -1567,6 +1568,7 @@ class KernelWriterAssembly(KernelWriter):
       "LocalWriteBaseAddrA", "LocalWriteBaseAddrB",
       "LocalWriteBaseAddrMXSA", "LocalWriteBaseAddrMXSB",
       "SwapA", "SwapB", "SwapMXSA", "SwapMXSB",
+      "ScaleStartParityMXSA", "ScaleStartParityMXSB",
     ]
     for name in sgprsToUndefine:
       if name in self.sgprs:
@@ -6238,9 +6240,18 @@ class KernelWriterAssembly(KernelWriter):
 
         # This is guaranteed to fit in 32-bit since the WG*MT is a number of elements in some unsigned direction:
         if useFixedSrd2:
-          # UseSubtileImpl fixedSrd2 case (including swizzle and nonSwizzle): tile start uses roundup(MT/swizzleSize0)
+          # UseSubtileImpl fixedSrd2 case (including swizzle and nonSwizzle).
+          # The per-tensor tile-count `mt` (roundUp(MT/swizzleSize0)) still drives
+          # the Srd+2 limit below.  The per-workgroup base, however, is the floor
+          # floor(WG*MT / swizzleSize0): for MT >= swizzleSize0 that equals WG*mt,
+          # but for a sub-group macrotile (MT < swizzleSize0 -- a 16-row MX-scale
+          # tile in a 32-row swizzle group) it keeps two adjacent workgroups in the
+          # SAME swizzle group (WG 0,1 -> group 0; WG 2,3 -> group 1) instead of
+          # overshooting a whole group per workgroup and running off the tensor.
           mt = roundUp(kernel[tP["mt"]] / swizzleSize0)
-          module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(tileStart+0), sgpr(tileStart+1), sgpr(tP["wg"]), mt, comment="WorkGroup[01] * roundup(MT/%u)"%swizzleSize0))
+          module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(tileStart+0), sgpr(tileStart+1), sgpr(tP["wg"]), kernel[tP["mt"]], comment="WorkGroup[01] * MT"))
+          if swizzleSize0 > 1:
+            module.add(SLShiftRightB32(dst=sgpr(tileStart+0), shiftHex=log2(swizzleSize0), src=sgpr(tileStart+0), comment="floor(WG*MT / %u) -> swizzle-group units"%swizzleSize0))
         else:
           module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(tileStart+0), sgpr(tileStart+1), sgpr(tP["wg"]), kernel[tP["mt"]], comment="WorkGroup[01] * MT"))
 
@@ -6317,6 +6328,16 @@ class KernelWriterAssembly(KernelWriter):
                   module.add(scalarMultiplyBpe("Srd%s+2"%tc, stmp+0, float(tP["bpeGR"]), comment="buffer_load limit for %s (tile-boundary, avoids 32-bit overflow)"%tc))
           module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(tileStart), sgpr(tileStart+1), sgpr(tileStart+0), \
                     strideF, comment="tlu=0, scaled tile-offset by stride"))
+          if isMxSwizzledScaleLayout and ("ScaleStartParity%s"%tc) in self.sgprs:
+            # Macrotile of an odd number of 16-row MMA tiles (16, 48, 80, ...):
+            # workgroup WG starts at MMA tile WG*odd, i.e. in the second half
+            # of a 32-row swizzle group when WG is odd.  The global read stays
+            # at the GROUP base (floor above) and so is in bounds exactly like
+            # an even tile's; the parity is recorded here and applied on the
+            # LDS side (lraTileAssignmentScaleSwizzled), which builds the byte
+            # selector of the scale fix-up from it.
+            module.add(SAndB32(dst=sgpr("ScaleStartParity%s"%tc), src0=sgpr(tP["wg"]), src1=1,
+                               comment="%s: workgroup starts in the 2nd half of a swizzle group? (LR parity)"%tc))
           if isPreShuffledAB:
             module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(tileStart), sgpr(tileStart+1), sgpr(tileStart+0), \
                       swizzleSize0, comment="pre-shuffled: scale by %u rows per block"%swizzleSize0))
@@ -9715,6 +9736,19 @@ class KernelWriterAssembly(KernelWriter):
 
 
       return module
+
+  def tailLoopNumIterVgprs(self, kernel) -> int:
+    """vgprs calculateLoopNumIter takes for the tail loop's iteration count, on top of what the kernel holds at that point.
+
+    LocalSplitU's wave offset checks out an aligned pair and one more and
+    returns them before the GSU component takes its own scratch
+    (GSU.tailLoopNumIterVgprs), so the peak is the larger of the two; nothing
+    when the kernel has no tail loop.
+    """
+    if kernel["NoTailLoop"]:
+      return 0
+    localSplitU = 3 if kernel["LocalSplitU"] > 1 else 0
+    return max(localSplitU, Component.GSU.find(self).tailLoopNumIterVgprs(self, kernel))
 
   def calculateLoopNumIter(self, kernel, tPA, tPB, loopIdx, tailloopInNll=False, NLLindex=0):
     module = Module("calculateLoopNumIter")
@@ -20785,10 +20819,66 @@ class KernelWriterAssembly(KernelWriter):
   #   clamped           = min(validN_wave, waveGroupN)
   #   numValid16NBlocks = clamped >> 4
   ##############################################################################
+  def emitWaveIndex(self, kernel, module, dst, divide=1, modulo=None, src=None, divComment=None, modComment=None):
+    """sgpr dst = (wave id / divide) % modulo, the scalar index of this wave.
+
+    The wave id is lane 0's Serial >> log2(WavefrontSize): a wave's index
+    along M is id % MIWaveGroup[0], along N id / MIWaveGroup[0].  divide and
+    modulo are powers of two (modulo None: no reduction).  With src, an sgpr
+    that already holds the wave id, Serial is not read again.
+    """
+    if divide & (divide - 1) or (modulo is not None and modulo & (modulo - 1)):
+      raise ValueError("%s: emitWaveIndex: divide %r and modulo %r have to be powers of two" % (self.states.kernelName, divide, modulo))
+    divShift = divide.bit_length() - 1
+    if src is None:
+      shift = int(kernel["WavefrontSize"]).bit_length() - 1 + divShift
+      module.add(VReadfirstlaneB32(dst=sgpr(dst), src=vgpr("Serial"), comment="lane 0 serial of this wave"))
+      module.add(SLShiftRightB32(dst=sgpr(dst), src=sgpr(dst), shiftHex=shift,
+                                 comment=divComment or ("waveId = serial >> %d" % shift if divide == 1
+                                                        else "waveId / %d = serial >> %d" % (divide, shift))))
+    elif divide > 1 or src != dst:
+      module.add(SLShiftRightB32(dst=sgpr(dst), src=sgpr(src), shiftHex=divShift, comment=divComment or "waveId / %d" % divide))
+    if modulo is not None:
+      module.add(SAndB32(dst=sgpr(dst), src0=sgpr(dst), src1=modulo - 1, comment=modComment or "waveId %% %d" % modulo))
+
+  def _emitModTileGuard(self, kernel, edgeModule, dim, guard, tmpS):
+    """ "modtile" ownership along dim: the valid rows / columns of this wave, in slot order, into sgpr `guard`.
+
+    Wave w owns tiles w*(n-1) .. +n-2 and tile W*(n-1)+w.  Its valid rows are
+    counted in slot order (pair part, then the mod tile); the mod tiles lie
+    behind every pair tile, so the count is monotonic and the block guards and
+    exec masks work on it as on the count of a contiguous wave:
+      rows = min(max(valid - w*(n-1)*16, 0), (n-1)*16) + min(max(valid - (W*(n-1)+w)*16, 0), 16)
+    with valid = rows of this macrotile inside the matrix.
+
+    On entry `guard` holds valid as the subtraction "size - workgroup * macrotile"
+    just left it (SCC set when it is out of range) and tmpS the wave's index
+    w along dim; tmpS is consumed.
+    """
+    numWaves, waveTiles = modTileDim(self, dim)
+    tile = kernel["MatrixInstM"] if dim == 0 else kernel["MatrixInstN"]
+    pair = (waveTiles - 1) * tile
+    what, whats = ("row", "rows") if dim == 0 else ("column", "columns")
+    modS = self.sgprPool.checkOut(1, "subtileModTile%s" % whats.capitalize(), preventOverflow=False)
+    edgeModule.add(SCSelectB32(dst=sgpr(guard), src0=0, src1=sgpr(guard), comment="0 if OOB"))
+    edgeModule.add(SMulI32(dst=sgpr(modS), src0=sgpr(tmpS), src1=tile, comment="w * %d" % tile))
+    edgeModule.add(SAddU32(dst=sgpr(modS), src0=sgpr(modS), src1=numWaves * pair,
+                           comment="first %s of the mod tile = (W*(n-1) + w) * %d" % (what, tile)))
+    edgeModule.add(SSubU32(dst=sgpr(modS), src0=sgpr(guard), src1=sgpr(modS), comment="valid - mod tile %s" % what))
+    edgeModule.add(SCSelectB32(dst=sgpr(modS), src0=0, src1=sgpr(modS), comment="0 if the mod tile is OOB"))
+    edgeModule.add(SMinU32(dst=sgpr(modS), src0=sgpr(modS), src1=tile, comment="valid %s of the mod tile" % whats))
+    edgeModule.add(SMulI32(dst=sgpr(tmpS), src0=sgpr(tmpS), src1=pair, comment="first %s of the pair part = w * (n-1) * %d" % (what, tile)))
+    edgeModule.add(SSubU32(dst=sgpr(guard), src0=sgpr(guard), src1=sgpr(tmpS), comment="valid - pair part %s" % what))
+    edgeModule.add(SCSelectB32(dst=sgpr(guard), src0=0, src1=sgpr(guard), comment="0 if the pair part is OOB"))
+    edgeModule.add(SMinU32(dst=sgpr(guard), src0=sgpr(guard), src1=pair, comment="valid %s of the pair part" % whats))
+    edgeModule.add(SAddU32(dst=sgpr(guard), src0=sgpr(guard), src1=sgpr(modS),
+                           comment=("remainder = valid rows of this wave in slot order" if dim == 0
+                                    else "validN_wave = valid columns of this wave in slot order")))
+    self.sgprPool.checkIn(modS)
+
   def _emitSubtileGuards(self, kernel, edgeModule):
     numWavesM     = kernel["MIWaveGroup"][0]
     numWavesN     = kernel["MIWaveGroup"][1]
-    log2numWavesM = int(log(numWavesM, 2))
     mBlockSize    = 16 if kernel["ProblemType"]["DestDataType"].isSingle() else 32
     mBlockShift   = int(log(mBlockSize, 2))
     waveGroupM    = kernel["MIWaveTile"][0] * kernel["MatrixInstM"]
@@ -20804,19 +20894,12 @@ class KernelWriterAssembly(KernelWriter):
     edgeModule.addComment1("UseSubtileImpl NonEdge guards: numValidD1Steps (MatrixInstM=%d) and numValid16NBlocks" % kernel["MatrixInstM"])
 
     # Read waveId once; extract M (lower bits) and N (upper bits) before AND destroys waveId.
-    waveSize = kernel["WavefrontSize"]
-    log2WaveSize = int(log(waveSize, 2))
-    edgeModule.add(VReadfirstlaneB32(dst=sgpr(tmpM), src=vgpr("Serial"),
-                                     comment="lane 0 serial of this wave"))
-    edgeModule.add(SLShiftRightB32(dst=sgpr(tmpM), src=sgpr(tmpM),
-                                   shiftHex=log2WaveSize, comment="waveId = serial >> %d" % log2WaveSize))
+    self.emitWaveIndex(kernel, edgeModule, tmpM)
     if numWavesN > 1:
-      edgeModule.add(SLShiftRightB32(dst=sgpr(tmpN), src=sgpr(tmpM),
-                                     shiftHex=log2numWavesM,
-                                     comment="waveIdN = waveId >> log2(numWavesM=%d)" % numWavesM))
-    # MIWaveGroup[0] is always a power of 2, so AND is correct for modulo.
-    edgeModule.add(SAndB32(dst=sgpr(tmpM), src0=sgpr(tmpM), src1=numWavesM - 1,
-                           comment="waveIdM = waveId & (numWavesM-1=%d)" % (numWavesM - 1)))
+      self.emitWaveIndex(kernel, edgeModule, tmpN, divide=numWavesM, src=tmpM,
+                         divComment="waveIdN = waveId >> log2(numWavesM=%d)" % numWavesM)
+    self.emitWaveIndex(kernel, edgeModule, tmpM, modulo=numWavesM, src=tmpM,
+                       modComment="waveIdM = waveId & (numWavesM-1=%d)" % (numWavesM - 1))
 
     # --- M guard ---
     # Each d1 step in the C-load batch corresponds to MatrixInstM rows.
@@ -20827,14 +20910,20 @@ class KernelWriterAssembly(KernelWriter):
     edgeModule.addComment0("M-guard: numValidD1Steps = min(ceil(max(validM-waveBase,0)/%d), MIWaveTile[0]=%d)" % (miM, kernel["MIWaveTile"][0]))
     edgeModule.add(SMulI32(dst=sgpr("SubtileMGuard"), src0=sgpr("WorkGroup0"), src1=mt0,
                            comment="WG0 * MT0"))
-    edgeModule.add(SMulI32(dst=sgpr(tmpM), src0=sgpr(tmpM), src1=waveGroupM,
-                           comment="waveBase = waveIdM * waveGroupM(%d)" % waveGroupM))
-    edgeModule.add(SAddU32(dst=sgpr(tmpM), src0=sgpr(tmpM), src1=sgpr("SubtileMGuard"),
-                           comment="totalMOffset = waveBase + WG0*MT0"))
-    edgeModule.add(SSubU32(dst=sgpr("SubtileMGuard"), src0=sgpr("SizeI"), src1=sgpr(tmpM),
-                           comment="validM_wave = SizeI - totalMOffset; SCC=1 if OOB"))
-    edgeModule.add(SCSelectB32(dst=sgpr("SubtileMGuard"), src0=0, src1=sgpr("SubtileMGuard"),
-                               comment="remainder = 0 if OOB"))
+    if modTileDim(self, 0) is None:
+      edgeModule.add(SMulI32(dst=sgpr(tmpM), src0=sgpr(tmpM), src1=waveGroupM,
+                             comment="waveBase = waveIdM * waveGroupM(%d)" % waveGroupM))
+      edgeModule.add(SAddU32(dst=sgpr(tmpM), src0=sgpr(tmpM), src1=sgpr("SubtileMGuard"),
+                             comment="totalMOffset = waveBase + WG0*MT0"))
+      edgeModule.add(SSubU32(dst=sgpr("SubtileMGuard"), src0=sgpr("SizeI"), src1=sgpr(tmpM),
+                             comment="validM_wave = SizeI - totalMOffset; SCC=1 if OOB"))
+      edgeModule.add(SCSelectB32(dst=sgpr("SubtileMGuard"), src0=0, src1=sgpr("SubtileMGuard"),
+                                 comment="remainder = 0 if OOB"))
+    else:
+      # "modtile": a wave's rows are not one contiguous block
+      edgeModule.add(SSubU32(dst=sgpr("SubtileMGuard"), src0=sgpr("SizeI"), src1=sgpr("SubtileMGuard"),
+                             comment="valid = SizeI - WG0*MT0; SCC=1 if OOB"))
+      self._emitModTileGuard(kernel, edgeModule, 0, "SubtileMGuard", tmpM)
     # Precompute clamped validM_wave for per-store exec mask (avoids recomputing per store)
     edgeModule.add(SMinU32(dst=sgpr(tmpM), src0=sgpr("SubtileMGuard"), src1=waveGroupM,
                            comment="validM_wave = min(remainder, waveGroupM=%d) (precomputed for exec mask)" % waveGroupM))
@@ -20856,7 +20945,10 @@ class KernelWriterAssembly(KernelWriter):
                            src0=self.sizeRef(kernel["ProblemType"]["Index1"]),
                            src1=sgpr("SubtileNGuard"),
                            comment="validN = SizeJ - WG1*MT1"))
-    if numWavesN > 1:
+    if modTileDim(self, 1) is not None:
+      # "modtile": a wave's columns are not one contiguous block (the subtraction above has left SCC)
+      self._emitModTileGuard(kernel, edgeModule, 1, "SubtileNGuard", tmpN)
+    elif numWavesN > 1:
       edgeModule.add(SMulI32(dst=sgpr(tmpN), src0=sgpr(tmpN), src1=waveGroupN,
                              comment="waveBaseN = waveIdN * waveGroupN(%d)" % waveGroupN))
       edgeModule.add(SSubU32(dst=sgpr("SubtileNGuard"), src0=sgpr("SubtileNGuard"), src1=sgpr(tmpN),
@@ -22530,6 +22622,10 @@ class KernelWriterAssembly(KernelWriter):
 
     maxVgprs, occupancy = self.setOccupancy(kernel)
 
+    # "modtile": the sgprs that hold the mod tile's per-wave distance for this
+    # store arm, taken before the batches are sized from the sgprs that are left.
+    self.modTileDistHold()
+
     ss = StoreState(self, kernel, gwvw, edge, beta, atomic, element,
                     vectorDataTypes, dim=factorDim,
                     emitGateResidual=emitGateResidual)
@@ -22580,6 +22676,9 @@ class KernelWriterAssembly(KernelWriter):
       and kernel["_GlobalAccumulation"] not in ("MultipleBufferSingleKernel", "MultipleBuffer")
       and not self._plsinFusedNoGuards()
     )
+    # "modtile": the mod tile's per-wave distance, once per store arm.
+    self.modTileDistBegin(kernel, edgeModule)
+
     if isSubtileNonEdge:
       self._emitSubtileGuards(kernel, edgeModule)
     else:
@@ -22758,6 +22857,8 @@ class KernelWriterAssembly(KernelWriter):
         ss.resetState()
         actLoopModuleList.append(actLoopModule)
         actLoopModuleCodeLength.append(countInstruction(actLoopModule))
+
+    self.modTileDistEnd()
 
     #################
     # Free after final vgpr calculation
@@ -23193,6 +23294,143 @@ class KernelWriterAssembly(KernelWriter):
     return self.addVecGlobalLoad(dataType, kernel, biasVgpr, addr0, addr1, addrCalc.biasOffset[factorDim], gwvw, comment="Load Bias")
 
   ##############################################################################
+  ##############################################################################
+  # "modtile" ownership (odd MIWaveTile MX scales, SubtileScaleEmit): the last M
+  # slot of wave w is tile W*(n-1)+w of the macrotile, which lies
+  # (W-1)*(n-1) - w*(n-2) tiles past "pair-part base + the slot's static offset".
+  # The subtile element stores of D / TD and loads of C address a slot as
+  # coord0-based register plus that static offset; their call sites in
+  # GlobalWriteBatch (_addStoreSlot, _readCSlot) move the address register by
+  # the per-wave distance for a mod-tile element around addStore / readInput
+  # (modTileStoreShift, modTileReadShift, modTileUnshift): the float32
+  # destination's stores and the loads of C.  (The single-tile store of the
+  # 16-bit destinations builds its own address.)
+  ##############################################################################
+  #
+  # That distance, (W-1)*(n-1) - w*(n-2) tiles, depends only on the wave.  A
+  # store arm (one globalWriteElementBatch) computes it once per modtile
+  # dimension, in rows / columns, into an sgpr it holds to the end of the arm
+  # (modTileDistHold / modTileDistBegin / modTileDistEnd); the uses scale it (bytes per row,
+  # strides) into their own scratch.  The entry code is only emitted for an arm
+  # that uses the distance.  This is the only form: a store arm that cannot
+  # hold the sgpr within the budget drops the kernel as a register overflow
+  # does (OddScaleResourceError, error code -2).
+  ##############################################################################
+  def modTileDistHold(self):
+    """Store-arm entry, before the batches are sized: take the distance sgprs.
+
+    The store sizes its batches from the sgprs left under the cap
+    (StoreState), so the hold has to be in the pool by then: an arm that
+    cannot spare it fails here, by name, not as a batch that overflows later.
+    """
+    if self.states.modTileDist:
+      raise OddScaleSchemeError("%s: a store arm takes the mod-tile distance while another holds it (store arms do not nest)" % self.states.kernelName)
+    for dim in (0, 1):
+      if modTileDim(self, dim) is None:
+        continue
+      entry = Module("modTileDist%u" % dim)
+      before = self.sgprPool.size()
+      try:
+        sDist = self.sgprPool.checkOut(1, "modTileDist%u" % dim, preventOverflow=False)
+      except RuntimeError as ex:
+        # the pool refusing to grow (occupancy limit)
+        raise OddScaleResourceError("%s: \"modtile\" on dimension %u: no sgpr for the mod-tile distance of a store arm (%s)"
+                                  % (self.states.kernelName, dim, ex)) from ex
+      if self.sgprPool.size() > max(before, self.states.regCaps["MaxSgpr"]):
+        raise OddScaleResourceError(
+            "%s: \"modtile\" on dimension %u: holding the mod-tile distance for a store arm needs %u sgprs, the limit is %u"
+            % (self.states.kernelName, dim, self.sgprPool.size(), self.states.regCaps["MaxSgpr"]))
+      self.states.modTileDist[dim] = [sDist, entry, False]
+
+  def modTileDistBegin(self, kernel, module):
+    """Store-arm entry: the place the computation of the held distances goes."""
+    for dim in sorted(self.states.modTileDist):
+      module.add(self.states.modTileDist[dim][1])
+
+  def modTileDistEnd(self):
+    for sDist, _, _ in self.states.modTileDist.values():
+      self.sgprPool.checkIn(sDist)
+    self.states.modTileDist = {}
+
+  def modTileDistSgpr(self, kernel, dim):
+    """The sgpr holding this wave's mod tile distance along dim, in rows (dim 0) / columns (dim 1), in the current store arm."""
+    held = self.states.modTileDist.get(dim)
+    if held is None:
+      raise OddScaleSchemeError("%s: mod-tile distance of dimension %u used outside a store arm" % (self.states.kernelName, dim))
+    sDist, entry, emitted = held
+    if not emitted:
+      numWaves, waveTiles = modTileDim(self, dim)
+      tile = kernel["MatrixInstM"] if dim == 0 else kernel["MatrixInstN"]
+      what = "rows" if dim == 0 else "columns"
+      if dim == 0:
+        self.emitWaveIndex(kernel, entry, sDist, modulo=numWaves)
+      else:
+        self.emitWaveIndex(kernel, entry, sDist, divide=kernel["MIWaveGroup"][0])
+      distBase, distPerWave = modTileDistance(numWaves, waveTiles)
+      entry.add(SMulI32(dst=sgpr(sDist), src0=sgpr(sDist), src1=distPerWave * tile, comment="w * (n-2) tiles"))
+      entry.add(SSubU32(dst=sgpr(sDist), src0=distBase * tile, src1=sgpr(sDist),
+                        comment="mod tile distance: (W-1)*(n-1) - w*(n-2) tiles, in %s (held for this store arm)" % what))
+      held[2] = True
+    return sDist
+
+  def modTileDistScaled(self, module, kernel, dim, unit, tmpS):
+    """The mod tile distance times a positive integer `unit`: the held sgpr itself for unit 1, else tmpS."""
+    if unit != int(unit) or unit < 1:
+      raise OddScaleSchemeError("%s: mod-tile distance scaled by %r, not by a positive integer" % (self.states.kernelName, unit))
+    sDist = self.modTileDistSgpr(kernel, dim)
+    if unit == 1:
+      return sDist
+    module.add(SMulI32(dst=sgpr(tmpS), src0=sgpr(sDist), src1=int(unit), comment="mod tile distance * %u" % unit))
+    return tmpS
+
+  def _modTileAddrShift(self, kernel, module, addrCalc, addrVgprIdx, bytesPerRow):
+    """Add the mod tile's per-wave row distance to an address vgpr; returns (sgpr to subtract, scratch to free), or None."""
+    if addrVgprIdx is None or not isModSlot(self, 0, addrCalc.coordOffset0):
+      return None
+    tmpS = self.sgprPool.checkOut(1, "modTileAddrShift", preventOverflow=False)
+    sShift = self.modTileDistScaled(module, kernel, 0, bytesPerRow, tmpS)
+    module.add(VAddU32(dst=vgpr(addrVgprIdx), src0=vgpr(addrVgprIdx), src1=sgpr(sShift), comment="address of the wave's mod tile"))
+    return (sShift, tmpS)
+
+  def _modTileAddrUnshift(self, module, addrVgprIdx, shift):
+    if shift is None:
+      return
+    sShift, tmpS = shift    # the sgpr holding the distance, the scratch to return
+    module.add(VSubU32(dst=vgpr(addrVgprIdx), src0=vgpr(addrVgprIdx), src1=sgpr(sShift), comment="back to the pair part's address"))
+    self.sgprPool.checkIn(tmpS)
+
+  def modTileStoreShift(self, kernel, module, ss, tc: str, addrCalc):
+    """Before addStore of a subtile D / TD element: move its address onto the wave's mod tile; returns what modTileUnshift takes."""
+    addrIdx, bytesPerRow = None, 0
+    # Only where the slot is addressed as shared base + static offset; the
+    # per-element (edge) form derives the address from the element's coord0,
+    # which AddrCalculation.emitAddressCoordIncrement has already moved.
+    if kernel["BufferStore"] and kernel.get("UseSubtileImpl") and ss.optSingleColVgpr:
+      if tc == 'D':
+        addrIdx, bytesPerRow = addrCalc.addrDVgpr, self.states.bpeCexternal
+      elif tc == 'TD':
+        addrIdx = addrCalc.addrGSUSyncVgprs
+        bytesPerRow = self.states.bpr * kernel["ProblemType"]["DestDataType"].numRegisters()
+    return addrIdx, self._modTileAddrShift(kernel, module, addrCalc, addrIdx, bytesPerRow)
+
+  def modTileReadShift(self, kernel, module, ss, tc: str, dataType, addrCalc, addr):
+    """Before readInput of a subtile C element: move its address onto the wave's mod tile; returns what modTileUnshift takes."""
+    addrIdx, bytesPerRow = None, 0
+    if kernel["BufferStore"] and kernel.get("UseSubtileImpl") and ss.optSingleColVgpr:
+      addrIdx = addr
+      if dataType == kernel["ProblemType"]["ComputeDataType"]:
+        bytesPerRow = self.states.bpeCinternal
+      elif tc == 'C' and kernel["_GlobalAccumulation"] == "MultipleBufferSingleKernel":
+        bytesPerRow = self.states.bpr * kernel["ProblemType"]["DestDataType"].numRegisters()
+      else:
+        bytesPerRow = self.states.bpeCexternal
+    return addrIdx, self._modTileAddrShift(kernel, module, addrCalc, addrIdx, bytesPerRow)
+
+  def modTileUnshift(self, module, shifted):
+    """After the store / read: the address register back on the pair part."""
+    addrIdx, shift = shifted
+    self._modTileAddrUnshift(module, addrIdx, shift)
+
   def addStore(self, kernel, ss, tc: str, addrCalc, sumIdx, tmpS01, edge, elementIdx=None, batchIdx=None,
                wsOffset=0, overrideAfterPrimerRows=0, comment="addStore", forceSlc: bool = False,
                peerD: bool = False):
