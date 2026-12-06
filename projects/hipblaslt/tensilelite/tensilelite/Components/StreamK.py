@@ -30,7 +30,7 @@ from rocisa.functions import scalarStaticDivideAndRemainder, sMagicDiv2, vectorS
 from .Subtile.SubtileLREmit import localReadResetOffsetsSubtile
 
 from ..Common import IsaVersion, print2, ceilDivide, log2, DataDirection
-from ..Common.Utilities import isMxf4SubtilePath, isSubtileSwizzledTensor
+from ..Common.Utilities import isSubtileSwizzledTensor
 from ..Common.DebugInstrMask import keepInstrComment
 from ..Component import Component
 from .TileProcessingStrategy import TileProcessingStrategy, TileWork
@@ -1823,15 +1823,12 @@ class StreamK(TileProcessingStrategy):
             # UseSubtileImpl arm of startVgprValuOffset below), so it is only correct
             # while vgprValuC is 0.  It is built here but emitted after the post-loop
             # code, which re-points vgprValuC at a freshly checked out base; without
-            # pinning, every operand shifts up by that base.  On tiles whose D
-            # accumulators spilled from the agpr pool into the vgpr pool the shifted
-            # window lands on a live accumulator.
-            # Scoped with the unbiased sumIdx below: pinning and biasing are one
-            # fix, and applying only half of it to the kernels that ship against
-            # develop's biased form would be a combination nothing has run.
-            if isMxf4SubtilePath(kernel):
-                partialsModule.add(RegSet("v", "vgprValuC", 0))
-                writer.states.deferredPartialsValuCPinned = True
+            # pinning, every operand shifts up by that base, off the registers the
+            # store checked out.  The shifted window lands on a live accumulator
+            # when D tiles spilled from the agpr pool into the vgpr pool, and past
+            # the last vgpr when the staging registers sit at the top of the pool.
+            partialsModule.add(RegSet("v", "vgprValuC", 0))
+            writer.states.deferredPartialsValuCPinned = True
             for edge in edges:
                 sIdx = writer.acquirePersistentConstSgpr(kernel, "PersistentWorkGroupIndex")
                 if writer.isPersistentConstantsToVgprEnabled(kernel):
@@ -1892,6 +1889,23 @@ class StreamK(TileProcessingStrategy):
         if tmpLocal is not None:
             writer.sgprPool.checkIn(tmpLocal)
 
+        return module
+
+    def partialsWriteProcedureInPlace(self, writer, kernel, vectorWidths, elements, edge, tmpVgpr, cvtVgprStruct, endLabel):
+        """partialsWriteProcedure emitted where it runs, inside the post-loop code.
+
+        A subtile kernel names the staging registers of the block from ValuC
+        base 0 (see writePartialsCommon, which defers the block and pins the
+        base there), so the base is 0 for the block here as well and the
+        post-loop base again behind it.
+        """
+        module = Module("StreamK partialsWriteProcedure in place")
+        pinValuC = bool(kernel.get("UseSubtileImpl"))
+        if pinValuC:
+            module.add(RegSet("v", "vgprValuC", 0))
+        module.add(self.partialsWriteProcedure(writer, kernel, vectorWidths, elements, False, False, edge, tmpVgpr, cvtVgprStruct, endLabel))
+        if pinValuC:
+            module.add(RegSet("v", "vgprValuC", writer.states.c.startVgprValu))
         return module
 
     def partialsWriteProcedure(self, writer, kernel, vectorWidths, elements, alpha, beta, edge, tmpVgpr, cvtVgprStruct, endLabel):
@@ -2427,12 +2441,13 @@ class StreamK(TileProcessingStrategy):
                 for vi in range(0, gwvw):
                     # loop over registers within one scalar
                     for rIdx in range(0, regsPerScalar):
-                        # UseSubtileImpl pins vgprValuC to 0 for this block, so the
-                        # holder value is the absolute register; the regular path
-                        # keeps the assembler macro's base.
+                        # UseSubtileImpl pins vgprValuC to 0 for this block (deferred:
+                        # writePartialsCommon; in place: partialsWriteProcedureInPlace),
+                        # so the holder value is the absolute register; the regular
+                        # path keeps the assembler macro's base.
                         startVgprValuOffset = 0 if kernel.get("UseSubtileImpl") else writer.states.c.startVgprValu
                         holder = ss.elementSumIdx[elementIdx]*regsPerScalar + regsPerScalar*vi + rIdx - startVgprValuOffset
-                        if isMxf4SubtilePath(kernel):
+                        if kernel.get("UseSubtileImpl"):
                             writer.assertNotSpilledDTile(holder, 1, "writePartials accvgpr read")
                         module.add(replaceHolder(codeAccVgprRead.popFirstItem(), holder))
                         # if kernel["StoreCInUnroll"] and not edge:
@@ -2505,16 +2520,11 @@ class StreamK(TileProcessingStrategy):
             addrCalc: AddrCalculation = ss.elementAddr[elementIdx]
             addr = addrCalc.addrDVgpr
             # elementSumIdx is an absolute vgpr index (it comes from vgprPool
-            # checkOut) and chooseGlobalWrite renders it as a raw register, so
-            # biasing it by a ValuC base makes the WS store read the wrong
-            # accumulators. Correcting that is scoped to the MXF4 subtile path
-            # because every other UseSubtileImpl kernel ships against the biased
-            # form and would have its partials store moved by the fix.
-            if kernel.get("UseSubtileImpl") and not isMxf4SubtilePath(kernel):
-                sumIdx = ss.elementSumIdx[elementIdx] + writer.states.c.startVgprValu
-            else:
-                sumIdx = ss.elementSumIdx[elementIdx]
-            if isMxf4SubtilePath(kernel):
+            # checkOut) and chooseGlobalWrite renders it as a raw register: the
+            # WS store reads the registers the accumulators were staged in, with
+            # no ValuC base added.
+            sumIdx = ss.elementSumIdx[elementIdx]
+            if kernel.get("UseSubtileImpl"):
                 writer.assertNotSpilledDTile(sumIdx, gwvw * (writer.states.bpeCinternal // writer.states.bpr),
                                              "writePartials WS store")
             storeWidth = gwvw  # pitch must match store/load width gwvw, not StoreVectorWidth (differ on source kernels)
@@ -4321,7 +4331,7 @@ class StreamKDynamic(StreamK):
             module.add(self.calculatePartialIdx(writer, kernel, sPartialIdx))
             module.add(self.computeWorkspaceSrd(writer, kernel, sgpr(sPartialIdx)))
             writer.sgprPool.checkIn(sPartialIdx)
-            module.add(self.partialsWriteProcedure(writer, kernel, vectorWidths, elements, False, False, edge, tmpVgpr, cvtVgprStruct, endLabel))
+            module.add(self.partialsWriteProcedureInPlace(writer, kernel, vectorWidths, elements, edge, tmpVgpr, cvtVgprStruct, endLabel))
 
         return module
         
@@ -4959,9 +4969,8 @@ class StreamKHybrid(StreamK):
 
             Component.WorkAssignment.find(writer).dispatch(writer, module, "PartialsSrd", emitDynamicSrd, emitStaticSrd)
 
-            module.add(self.partialsWriteProcedure(writer, kernel, vectorWidths, elements,
-                                                   False, False, edge, tmpVgpr, cvtVgprStruct,
-                                                   endLabel))
+            module.add(self.partialsWriteProcedureInPlace(writer, kernel, vectorWidths, elements, edge, tmpVgpr,
+                                                          cvtVgprStruct, endLabel))
 
         return module
 
