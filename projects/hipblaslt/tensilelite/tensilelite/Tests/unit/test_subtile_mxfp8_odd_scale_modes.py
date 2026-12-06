@@ -1090,7 +1090,7 @@ def test_partition_candidate_that_does_not_converge(_gp_gfx950, gfx950_iim, asse
 
 
 def test_partition_candidates_are_sizes(_gp_gfx950, gfx950_iim, assembler, monkeypatch):
-    """Every candidate of the search is a pair of sizes: the whole dimension, then cuts in two with the larger piece first."""
+    """Every candidate of the search is a pair of sizes: the whole dimension, then cuts in two from the most balanced one up."""
     import tensilelite.Components.Subtile.Kernel as SK
     tried = []
     real = SK.LogicalScheduler.getNumVgpr
@@ -1099,7 +1099,7 @@ def test_partition_candidates_are_sizes(_gp_gfx950, gfx950_iim, assembler, monke
         return 10 ** 6
     monkeypatch.setattr(SK.LogicalScheduler, "getNumVgpr", need)
     assert _dropped(gfx950_iim, assembler, [16, 16, 128, 1, 1, 13, 5, 2, 2], **_DU256) == (-2, "")
-    assert [t for i, t in enumerate(tried) if t not in tried[:i]] == [(13, 5), (12, 5), (10, 5), (8, 5)]
+    assert [t for i, t in enumerate(tried) if t not in tried[:i]] == [(13, 5), (8, 5), (10, 5), (12, 5)]
 
 
 @pytest.mark.parametrize("mi,tc", [([16, 16, 128, 1, 1, 13, 5, 2, 2], "MXSA"), ([16, 16, 128, 1, 1, 5, 13, 2, 2], "MXSB")])
@@ -1316,19 +1316,16 @@ _T5x13 = [16, 16, 128, 1, 1, 5, 13, 2, 2]     # MT160x416
 
 
 @pytest.mark.parametrize("mi,over,partition,passedOver", [
-    # 13 tiles on two waves next to 5 (DepthU 256): 8 + 5
-    (_T13x5, _DU256, (8, 5), ["13 x 5: 308 vgprs + 2 for the tail's iteration count, 229 available", "12 x 5: 285 vgprs + 2 for the tail's iteration count, 229 available",
-                              "10 x 5: 253 vgprs + 2 for the tail's iteration count, 229 available"]),
-    (_T5x13, _DU256, (5, 8), ["5 x 13: 308 vgprs + 2 for the tail's iteration count, 229 available", "5 x 12: 285 vgprs + 2 for the tail's iteration count, 229 available",
-                              "5 x 10: 253 vgprs + 2 for the tail's iteration count, 229 available"]),
+    # 13 tiles on two waves next to 5 (DepthU 256): 8 + 5, the first cut tried
+    (_T13x5, _DU256, (8, 5), ["13 x 5: 308 vgprs + 2 for the tail's iteration count, 229 available"]),
+    (_T5x13, _DU256, (5, 8), ["5 x 13: 308 vgprs + 2 for the tail's iteration count, 229 available"]),
     # ordinary cases: an even kernel, a dimension in one piece, "perm" in pieces, the dual-period forced split
     # (an even kernel is searched on its tiles alone: the tail's scratch is not part of its budget)
     ([16, 16, 128, 1, 1, 8, 8, 2, 2], _DU256, (8, 4), ["8 x 8: 272 vgprs, 239 available"]),
     (_ODD_M7_2W, _DU256, (7, 4), ["7 x 8: 256 vgprs + 2 for the tail's iteration count, 236 available"]),
-    # without GlobalSplitU the tail's iteration count takes no vgpr, and 10 + 3 fits
-    (_ODD_M13, dict(_DU256, StreamK=3, GlobalSplitU=0), (10, 4), ["13 x 4: 290 vgprs, 237 available", "12 x 4: 268 vgprs, 237 available"]),
-    (_ODD_M13, _DU256, (8, 4), ["13 x 4: 290 vgprs + 2 for the tail's iteration count, 237 available", "12 x 4: 268 vgprs + 2 for the tail's iteration count, 237 available",
-                    "10 x 4: 236 vgprs + 2 for the tail's iteration count, 237 available"]),
+    # 13 tiles are 8 + 5 with and without GlobalSplitU (10 + 3 would fit the Stream-K kernel as well)
+    (_ODD_M13, dict(_DU256, StreamK=3, GlobalSplitU=0), (8, 4), ["13 x 4: 290 vgprs, 237 available"]),
+    (_ODD_M13, _DU256, (8, 4), ["13 x 4: 290 vgprs + 2 for the tail's iteration count, 237 available"]),
     (_ODD_M5_2W, {}, (3, 2), []),
     (_ODD_M9_2W, {}, (5, 4), []),
 ])
@@ -1372,141 +1369,143 @@ def test_tail_scratch_is_in_the_budget_of_odd_scale_dimensions_only(_gp_gfx950, 
 # the partition; the dual-period DepthU 128 kernels have a forced split), and
 # the four kernels of test_large_odd_tile_count_emits_single_period.
 #
-# Columns: waves, tiles per wave, the partition (M x N tiles) of a Stream-K
-# kernel (the shipped DepthU 256 parameters: the tail's iteration count takes
-# no vgpr), and the partition with GlobalSplitU, whose tail computes the
-# iteration count with two scratch vgprs while the loop holds its tiles ("="
-# when it is the same).  A change of any cut changes generated kernels: update
-# the row together with a verification of the kernel.
+# Columns: waves, tiles per wave, the partition (M x N tiles).  A dimension
+# that is cut takes the most balanced cut at an even tile, so the cut of an odd
+# scale dimension follows from its tile count (7: 4 + 3, 9: 6 + 3, 11: 6 + 5,
+# 13: 8 + 5, 15: 8 + 7) and is the same for a Stream-K kernel (the shipped
+# DepthU 256 parameters: the tail's iteration count takes no vgpr) and for a
+# GlobalSplitU kernel (two scratch vgprs while the loop holds its tiles): both
+# are checked against the one column.  A change of any cut changes generated
+# kernels: update the row together with a verification of the kernel.
 _PINNED_CUTS = """
-    1x2 7x7   7x6   =
-    1x2 7x8   7x4   =
-    1x2 8x7   4x7   =
-    1x2 9x5   8x5   =
-    1x2 9x6   8x6   6x6
-    1x2 9x7   6x7   =
-    1x2 10x5  5x5   =
-    1x2 10x7  5x7   =
-    1x2 11x3  10x3  =
-    1x2 11x4  10x4  =
-    1x2 11x5  8x5   =
-    1x2 11x6  6x6   =
-    1x2 12x3  6x3   =
-    1x2 12x5  6x5   =
-    1x2 13x1  12x1  =
-    1x2 13x2  12x2  =
-    1x2 13x3  10x3  =
-    1x2 13x4  10x4  8x4
-    1x2 14x1  7x1   =
-    1x2 14x3  7x3   =
-    1x2 15x1  12x1  =
-    1x2 15x2  12x2  =
-    1x2 16x1  8x1   =
-    1x4 8x7   4x7   =
-    1x4 10x5  5x5   =
-    1x4 12x3  6x3   =
-    1x4 12x5  6x5   =
-    1x4 13x4  10x4  8x4
-    1x4 14x1  7x1   =
-    1x4 14x3  7x3   =
-    1x4 14x5  7x5   =
-    1x4 15x4  10x4  8x4
-    1x4 16x1  8x1   =
-    1x4 16x3  8x3   =
-    2x1 1x13  1x12  =
-    2x1 1x14  1x7   =
-    2x1 1x15  1x12  =
-    2x1 1x16  1x8   =
-    2x1 2x13  2x12  =
-    2x1 2x15  2x12  =
-    2x1 3x11  3x10  =
-    2x1 3x12  3x6   =
-    2x1 3x13  3x10  =
-    2x1 3x14  3x7   =
-    2x1 4x11  4x10  =
-    2x1 4x13  4x10  4x8
-    2x1 5x9   5x8   =
-    2x1 5x10  5x5   =
-    2x1 5x11  5x8   =
-    2x1 5x12  5x6   =
-    2x1 6x9   6x8   6x6
-    2x1 6x11  6x6   =
-    2x1 7x7   7x6   =
-    2x1 7x8   7x4   =
-    2x1 7x9   7x6   =
-    2x1 7x10  7x5   =
-    2x1 8x7   4x7   =
-    2x2 1x13  1x12  =
-    2x2 1x14  1x7   =
-    2x2 1x15  1x12  =
-    2x2 1x16  1x8   =
-    2x2 2x13  2x12  =
-    2x2 2x15  2x12  =
-    2x2 3x11  3x10  =
-    2x2 3x12  3x6   =
-    2x2 3x13  3x10  =
-    2x2 3x14  3x7   =
-    2x2 3x15  3x10  =
-    2x2 4x11  4x10  =
-    2x2 4x13  4x10  4x8
-    2x2 5x9   5x8   =
-    2x2 5x10  5x5   =
-    2x2 5x11  5x8   =
-    2x2 5x12  5x6   =
-    2x2 5x13  5x8   =
-    2x2 6x9   6x8   6x6
-    2x2 6x11  6x6   =
-    2x2 7x7   7x6   =
-    2x2 7x8   7x4   =
-    2x2 7x9   7x6   =
-    2x2 7x10  7x5   =
-    2x2 8x7   4x7   =
-    2x2 9x5   8x5   =
-    2x2 9x6   8x6   6x6
-    2x2 9x7   6x7   =
-    2x2 10x5  5x5   =
-    2x2 10x7  5x7   =
-    2x2 11x3  10x3  =
-    2x2 11x4  10x4  =
-    2x2 11x5  8x5   =
-    2x2 11x6  6x6   =
-    2x2 12x3  6x3   =
-    2x2 12x5  6x5   =
-    2x2 13x1  12x1  =
-    2x2 13x2  12x2  =
-    2x2 13x3  10x3  =
-    2x2 13x4  10x4  8x4
-    2x2 13x5  8x5   =
-    2x2 14x1  7x1   =
-    2x2 14x3  7x3   =
-    2x2 15x1  12x1  =
-    2x2 15x2  12x2  =
-    2x2 15x3  10x3  =
-    2x2 16x1  8x1   =
-    2x4 14x1  7x1   =
-    4x1 1x14  1x7   =
-    4x1 1x16  1x8   =
-    4x1 3x12  3x6   =
-    4x1 3x14  3x7   =
-    4x1 3x16  3x8   =
-    4x1 4x13  4x10  4x8
-    4x1 4x15  4x10  4x8
-    4x1 5x10  5x5   =
-    4x1 5x12  5x6   =
-    4x1 5x14  5x7   =
-    4x1 7x8   7x4   =
-    4x2 1x14  1x7   =
+    1x2 7x7   7x4
+    1x2 7x8   7x4
+    1x2 8x7   4x7
+    1x2 9x5   6x5
+    1x2 9x6   6x6
+    1x2 9x7   6x7
+    1x2 10x5  5x5
+    1x2 10x7  5x7
+    1x2 11x3  6x3
+    1x2 11x4  6x4
+    1x2 11x5  6x5
+    1x2 11x6  6x6
+    1x2 12x3  6x3
+    1x2 12x5  6x5
+    1x2 13x1  8x1
+    1x2 13x2  8x2
+    1x2 13x3  8x3
+    1x2 13x4  8x4
+    1x2 14x1  7x1
+    1x2 14x3  7x3
+    1x2 15x1  8x1
+    1x2 15x2  8x2
+    1x2 16x1  8x1
+    1x4 8x7   4x7
+    1x4 10x5  5x5
+    1x4 12x3  6x3
+    1x4 12x5  6x5
+    1x4 13x4  8x4
+    1x4 14x1  7x1
+    1x4 14x3  7x3
+    1x4 14x5  7x5
+    1x4 15x4  8x4
+    1x4 16x1  8x1
+    1x4 16x3  8x3
+    2x1 1x13  1x8
+    2x1 1x14  1x7
+    2x1 1x15  1x8
+    2x1 1x16  1x8
+    2x1 2x13  2x8
+    2x1 2x15  2x8
+    2x1 3x11  3x6
+    2x1 3x12  3x6
+    2x1 3x13  3x8
+    2x1 3x14  3x7
+    2x1 4x11  4x6
+    2x1 4x13  4x8
+    2x1 5x9   5x6
+    2x1 5x10  5x5
+    2x1 5x11  5x6
+    2x1 5x12  5x6
+    2x1 6x9   6x6
+    2x1 6x11  6x6
+    2x1 7x7   7x4
+    2x1 7x8   7x4
+    2x1 7x9   7x6
+    2x1 7x10  7x5
+    2x1 8x7   4x7
+    2x2 1x13  1x8
+    2x2 1x14  1x7
+    2x2 1x15  1x8
+    2x2 1x16  1x8
+    2x2 2x13  2x8
+    2x2 2x15  2x8
+    2x2 3x11  3x6
+    2x2 3x12  3x6
+    2x2 3x13  3x8
+    2x2 3x14  3x7
+    2x2 3x15  3x8
+    2x2 4x11  4x6
+    2x2 4x13  4x8
+    2x2 5x9   5x6
+    2x2 5x10  5x5
+    2x2 5x11  5x6
+    2x2 5x12  5x6
+    2x2 5x13  5x8
+    2x2 6x9   6x6
+    2x2 6x11  6x6
+    2x2 7x7   7x4
+    2x2 7x8   7x4
+    2x2 7x9   7x6
+    2x2 7x10  7x5
+    2x2 8x7   4x7
+    2x2 9x5   6x5
+    2x2 9x6   6x6
+    2x2 9x7   6x7
+    2x2 10x5  5x5
+    2x2 10x7  5x7
+    2x2 11x3  6x3
+    2x2 11x4  6x4
+    2x2 11x5  6x5
+    2x2 11x6  6x6
+    2x2 12x3  6x3
+    2x2 12x5  6x5
+    2x2 13x1  8x1
+    2x2 13x2  8x2
+    2x2 13x3  8x3
+    2x2 13x4  8x4
+    2x2 13x5  8x5
+    2x2 14x1  7x1
+    2x2 14x3  7x3
+    2x2 15x1  8x1
+    2x2 15x2  8x2
+    2x2 15x3  8x3
+    2x2 16x1  8x1
+    2x4 14x1  7x1
+    4x1 1x14  1x7
+    4x1 1x16  1x8
+    4x1 3x12  3x6
+    4x1 3x14  3x7
+    4x1 3x16  3x8
+    4x1 4x13  4x8
+    4x1 4x15  4x8
+    4x1 5x10  5x5
+    4x1 5x12  5x6
+    4x1 5x14  5x7
+    4x1 7x8   7x4
+    4x2 1x14  1x7
 """
 
 
 def _pinned_cuts():
     for line in _PINNED_CUTS.split("\n"):
         if line.strip():
-            waves, tiles, streamK, gsu = line.split()
+            waves, tiles, cut = line.split()
             pair = lambda text: tuple(int(x) for x in text.split("x"))
             mi = [16, 16, 128, 1, 1, *pair(tiles), *pair(waves)]
-            yield pytest.param(mi, dict(StreamK=3, GlobalSplitU=0), pair(streamK), id="%s:%s-streamk" % (waves, tiles))
-            yield pytest.param(mi, {}, pair(streamK if gsu == "=" else gsu), id="%s:%s-gsu" % (waves, tiles))
+            yield pytest.param(mi, dict(StreamK=3, GlobalSplitU=0), pair(cut), id="%s:%s-streamk" % (waves, tiles))
+            yield pytest.param(mi, {}, pair(cut), id="%s:%s-gsu" % (waves, tiles))
 
 
 class _PartitionChosen(BaseException):
@@ -1593,7 +1592,7 @@ def test_piece_end_keeps_a_register_for_the_group_behind_it(_gp_gfx950, gfx950_i
     monkeypatch.setattr(LS.LogicalScheduler, "allocVgprTiles", alloc)
     src = _emit(gfx950_iim, assembler, [16, 16, 128, 1, 1, 11, 4, 1, 2], **_DU256)
     (cut, ends, keys), = seen
-    assert cut == 10 and ends == [9] and keys == [0, 2, 4, 6, 8, 9, 10]
+    assert cut == 6 and ends == [5] and keys == [0, 2, 4, 5, 6, 8, 10]      # 11 tiles: 6 + 5
     body = _regions(src)["MAINLOOP_C0"]
     events = _piece_events(body, "MXSA")
     behind = [b for _, b in events if b is not None]
