@@ -6143,6 +6143,29 @@ class TestMxfp8BodyPasses:
                 if isinstance(inst, SWaitCnt)] == [
             "fallthrough-drain", "at-join", "after-branch"]
 
+    @staticmethod
+    def _openerCell(mfmaWaitBefore):
+        """mfma behind its wait; an opener (VMEM wait, drain, barrier) with a read behind it."""
+        from types import SimpleNamespace
+        kind = lambda name, **extra: SimpleNamespace(kind=name, **extra)
+        shape = [("mfma", 1), ("wait_lr", mfmaWaitBefore), ("wait_gr", None),
+                 ("wait_lr", 2), ("sync", 3), ("lr", 4)]
+        return [[[EmittedModule(moduleId=i, before=before,
+                                source=kind(name, halfOpener=0 if name == "wait_gr" else None))
+                  for i, (name, before) in enumerate(shape)]]]
+
+    def test_opener_drain_goes_when_the_mfma_wait_is_ahead_of_it(self):
+        cell = LogicalScheduler._dropOpenerDrainsBehindMfmaWait(self._openerCell(None))[0][0]
+        assert [(em.moduleId, em.opType, em.before) for em in cell] == [
+            (0, "mfma", 1), (1, "wait_lr", None), (2, "wait_gr", None),
+            (4, "sync", 2), (5, "lr", 4)]
+
+    def test_opener_drain_stays_when_the_mfma_reads_behind_the_opener(self):
+        emitted = self._openerCell(5)
+        cell = LogicalScheduler._dropOpenerDrainsBehindMfmaWait(emitted)[0][0]
+        assert cell is emitted[0][0]
+        assert [em.opType for em in cell].count("wait_lr") == 2
+
 
 class TestMainLoopLdsReads:
     """checkMainLoopLdsReads: reads of LDS the loop loads wait for the load

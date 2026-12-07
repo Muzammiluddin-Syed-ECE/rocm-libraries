@@ -5662,6 +5662,8 @@ class LogicalScheduler:
         shadow_entries = None
         if schedule:
             emitted_3d, shadow_entries = self._takeEntryScaleReads(emitted_3d)
+        if schedule and self.halfDisjoint:
+            emitted_3d = self._dropOpenerDrainsBehindMfmaWait(emitted_3d)
         if schedule and (label.startswith("MAINLOOP") or self._isExitBody(label)):
             self._mainLoopOrigins.update(
                 (id(inst), (label, em.opType, em.source.tensor,
@@ -5973,6 +5975,46 @@ class LogicalScheduler:
                 cells.append(em_list)
             cells_3d.append(cells)
         return cells_3d, entries or None
+
+    @staticmethod
+    def _dropOpenerDrainsBehindMfmaWait(emitted_3d):
+        """Drop a half opener's local-read drain the first MFMA's wait covers.
+
+        An opener is a VMEM wait, a local-read drain and a barrier, and the
+        instruction scheduler issues it behind the cell's first MFMA. That
+        MFMA's own local-read wait is ahead of it, so the opener's drain
+        retires nothing, unless the MFMA's wait is itself ordered behind the
+        opener: then the MFMA reads what the opener's barrier released, the
+        opener comes first, and its drain stays.
+        """
+        cells_3d = []
+        for partition in emitted_3d:
+            cells = []
+            for em_list in partition:
+                byId = {em.moduleId: em for em in em_list}
+                dropped = set()
+                for sync in em_list:
+                    drain = byId.get(sync.before) if sync.opType == "sync" else None
+                    opener = byId.get(drain.before) if drain is not None else None
+                    if not (drain is not None and drain.opType == "wait_lr"
+                            and opener is not None and opener.opType == "wait_gr"
+                            and getattr(opener.source, "halfOpener", None) is not None):
+                        continue
+                    mfma = next((em for em in em_list if em.opType == "mfma"), None)
+                    wait = byId.get(mfma.before) if mfma is not None else None
+                    if wait is None or wait.opType != "wait_lr" or wait is drain:
+                        continue
+                    behind = wait
+                    while behind is not None and behind is not sync and behind is not drain:
+                        behind = byId.get(behind.before)
+                    if behind is None:
+                        dropped.add(drain.moduleId)
+                if dropped:
+                    em_list = LogicalScheduler._rewire_before(
+                        [copy.copy(em) for em in em_list], dropped)
+                cells.append(em_list)
+            cells_3d.append(cells)
+        return cells_3d
 
     def _placeEntryScaleSpill(self, module, leftovers):
         """Read in the NGLL behind the loop the entry scales its tail could not.
