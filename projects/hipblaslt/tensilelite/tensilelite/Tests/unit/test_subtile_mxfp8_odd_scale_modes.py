@@ -1944,3 +1944,50 @@ def test_scale_fix_order_is_not_checked_for_even_kernels(_gp_gfx950, gfx950_iim,
         raise AssertionError("checked " + where)
     monkeypatch.setattr(LS, "checkScaleFixOrder", check)
     _emit(gfx950_iim, assembler, [16, 16, 128, 1, 1, 4, 4, 2, 2])
+
+
+# ---------------------------------------------------------------------------
+# Tile start of the global reads (computeLoadSrd)
+# ---------------------------------------------------------------------------
+_TILE_START_RE = re.compile(
+    r"^s_mul_hi_u32 (s\d+), s\[sgprWorkGroup([01])\], (\d+)[^\n]*\n"
+    r"s_mul_i32 (s\d+), s\[sgprWorkGroup\2\], \3[^\n]*\n"
+    r"(s_lshr_b32 \4, \4, (\d+)\b)?", re.M)
+
+
+def _tile_starts(src):
+    """(workgroup index, multiplier, shift or None) of every 64-bit workgroup multiply, in emission order."""
+    return [(int(m.group(2)), int(m.group(3)), int(m.group(6)) if m.group(5) else None)
+            for m in _TILE_START_RE.finditer(src)]
+
+
+@pytest.mark.parametrize("mi,macroTile", [
+    ([16, 16, 128, 1, 1, 2, 4, 1, 4], (32, 256)),
+    ([16, 16, 128, 1, 1, 4, 4, 2, 2], (128, 128)),
+])
+def test_tile_start_of_whole_swizzle_groups_is_one_multiply(_gp_gfx950, gfx950_iim, assembler, mi, macroTile):
+    """A macrotile of whole 32-row scale groups: WorkGroup * (MT/32), with no shift behind it (the form of every shipped kernel)."""
+    starts = _tile_starts(_emit(gfx950_iim, assembler, mi))
+    assert all(shift is None for _, _, shift in starts), starts
+    for wg, mt in enumerate(macroTile):
+        assert (wg, mt, None) in starts          # data tensor, in elements
+        assert (wg, mt // 32, None) in starts    # scale tensor, in swizzle groups
+        assert {m for w, m, _ in starts if w == wg} == {mt, mt // 32}
+
+
+@pytest.mark.parametrize("mi,macroTile", [
+    (_ODD_M5_1W, (80, 128)),     # odd in M only: the scale of B keeps the one-multiply form
+    (_SKINNY_M, (16, 256)),      # a macrotile smaller than a group
+    (_BOTH_ODD_2W, (160, 160)),  # 10 tiles a macrotile: whole groups again, although MIWaveTile is odd
+    (_BOTH_ODD_1W, (80, 80)),
+])
+def test_tile_start_of_a_part_group_macrotile_is_multiply_then_shift(_gp_gfx950, gfx950_iim, assembler, mi, macroTile):
+    """A macrotile that is not whole groups (an odd number of 16-row tiles): floor(WorkGroup * MT / 32), multiply then shift."""
+    starts = _tile_starts(_emit(gfx950_iim, assembler, mi))
+    for wg, mt in enumerate(macroTile):
+        assert (wg, mt, None) in starts          # data tensor, in elements
+        scale = (wg, mt, 5) if mt % 32 else (wg, mt // 32, None)
+        assert scale in starts
+        other = (wg, mt // 32, None) if mt % 32 else (wg, mt, 5)
+        assert other not in starts
+        assert {(m, s) for w, m, s in starts if w == wg} == {(mt, None), scale[1:]}

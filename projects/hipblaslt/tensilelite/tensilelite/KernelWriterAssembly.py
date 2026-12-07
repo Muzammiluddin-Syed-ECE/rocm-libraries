@@ -6240,17 +6240,18 @@ class KernelWriterAssembly(KernelWriter):
 
         # This is guaranteed to fit in 32-bit since the WG*MT is a number of elements in some unsigned direction:
         if useFixedSrd2:
-          # UseSubtileImpl fixedSrd2 case (including swizzle and nonSwizzle).
-          # The per-tensor tile-count `mt` (roundUp(MT/swizzleSize0)) still drives
-          # the Srd+2 limit below.  The per-workgroup base, however, is the floor
-          # floor(WG*MT / swizzleSize0): for MT >= swizzleSize0 that equals WG*mt,
-          # but for a sub-group macrotile (MT < swizzleSize0 -- a 16-row MX-scale
-          # tile in a 32-row swizzle group) it keeps two adjacent workgroups in the
-          # SAME swizzle group (WG 0,1 -> group 0; WG 2,3 -> group 1) instead of
-          # overshooting a whole group per workgroup and running off the tensor.
+          # UseSubtileImpl fixedSrd2 case (including swizzle and nonSwizzle): the
+          # tile start is the swizzle group that holds the workgroup's first row.
+          # `mt` (roundUp(MT/swizzleSize0)) also drives the Srd+2 limit below.
           mt = roundUp(kernel[tP["mt"]] / swizzleSize0)
-          module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(tileStart+0), sgpr(tileStart+1), sgpr(tP["wg"]), kernel[tP["mt"]], comment="WorkGroup[01] * MT"))
-          if swizzleSize0 > 1:
+          if kernel[tP["mt"]] % swizzleSize0 == 0:
+            module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(tileStart+0), sgpr(tileStart+1), sgpr(tP["wg"]), mt, comment="WorkGroup[01] * roundup(MT/%u)"%swizzleSize0))
+          else:
+            # A macrotile that is not a whole number of groups (an odd number
+            # of 16-row MX-scale tiles in 32-row groups): WG * roundup(MT/size)
+            # overshoots, floor(WG*MT / size) is the group of the first row
+            # (MT 16: WG 0,1 -> group 0; WG 2,3 -> group 1).
+            module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(tileStart+0), sgpr(tileStart+1), sgpr(tP["wg"]), kernel[tP["mt"]], comment="WorkGroup[01] * MT"))
             module.add(SLShiftRightB32(dst=sgpr(tileStart+0), shiftHex=log2(swizzleSize0), src=sgpr(tileStart+0), comment="floor(WG*MT / %u) -> swizzle-group units"%swizzleSize0))
         else:
           module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(tileStart+0), sgpr(tileStart+1), sgpr(tP["wg"]), kernel[tP["mt"]], comment="WorkGroup[01] * MT"))
