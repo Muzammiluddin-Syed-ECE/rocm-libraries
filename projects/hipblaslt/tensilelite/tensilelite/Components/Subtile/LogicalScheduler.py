@@ -5610,7 +5610,8 @@ class LogicalScheduler:
         )
         from .InstructionPredicates import _isDsRead, _registerIndex
         from .SchedulePasses import (
-            issueSaluFirst, keepValuBehindLeader, placeTailScaleRefreshes, readInOpeningBarrierGap,
+            dropDominatedLgkmWaits, issueSaluFirst, keepValuBehindLeader, placeTailScaleRefreshes,
+            readInOpeningBarrierGap,
             spillC0ScaleRefreshes,
         )
         from .ScheduleChecks import (
@@ -5913,6 +5914,9 @@ class LogicalScheduler:
         # Its FUSED copy is excluded: the woven stores are placed against it.
         bodyPasses = steady or self._isNllBody(label)
         if self.halfDisjoint and bodyPasses:
+            # Whether a drain retires anything depends on where the reads were
+            # placed, so it is decided on the scheduled body.
+            dropDominatedLgkmWaits(module)
             barrier_gap_reads = (label == "MAINLOOP_C1" and self.config.dualPeriodScale
                                  and self._mainloopC0Schedule is not None)
             if barrier_gap_reads:
@@ -8242,6 +8246,7 @@ class LogicalScheduler:
             dropRelaxedFencesThatRetireNothing(
                 self._mainLoopBodies(mainloop), self._relaxedFences)
         self._relaxedFences = []
+        self._dropExitDominatedLgkmWaits(module)
         self._dropRedundantExitSyncs(writer, kernel, module, firstExitItem)
         self._checkPreloopDeferredMt0(module, mainloop)
         if self.halfDisjoint:
@@ -8315,6 +8320,30 @@ class LogicalScheduler:
 
         walk(mainloop)
         return bodies
+
+    def _dropExitDominatedLgkmWaits(self, module):
+        """Run dropDominatedLgkmWaits on every exit and tail region of module.
+
+        The main-loop bodies run it in _emitLoop. Each region starts with
+        nothing proven, so a wait right after a region's entry label stays.
+        """
+        from .InstructionPredicates import _isCodeModule
+        from .SchedulePasses import dropDominatedLgkmWaits
+        if not self.halfDisjoint:
+            return
+
+        def walk(container):
+            for item in container.items():
+                if not _isCodeModule(item):
+                    continue
+                name = getattr(item, "name", None)
+                if name in self._regionLabels:
+                    if not name.startswith(("MAINLOOP", "PRELOOP")):
+                        dropDominatedLgkmWaits(item)
+                else:
+                    walk(item)
+
+        walk(module)
 
     def _dropRedundantExitSyncs(self, writer, kernel, module, firstExitItem):
         """Run dropRedundantExitSyncs on the exits that follow the main loop.
@@ -8398,6 +8427,7 @@ class LogicalScheduler:
                                   schedule=False))
         for inst in self._emitter.emit_mask_k_done():
             module.add(inst)
+        self._dropExitDominatedLgkmWaits(module)
         return module
 
     # ── VGPR tile allocation ──────────────────────────────

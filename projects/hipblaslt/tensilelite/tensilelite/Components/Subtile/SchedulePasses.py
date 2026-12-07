@@ -163,6 +163,48 @@ def spillC0ScaleRefreshes(schedule, entries):
     return True
 
 
+def dropDominatedLgkmWaits(module):
+    """Remove an lgkmcnt(0) that follows another with no new LDS or scalar load.
+
+    A count of 0 drains every outstanding ds_read and s_load. The next
+    full drain is redundant until one of those issues again. A wait that
+    also carries vmcnt keeps that half. Nothing is known at the start of
+    module, at a label (another path may join there) or after a branch.
+    """
+    state = {"zero": False}
+
+    def walk(container) -> None:
+        kept = []
+        for inst in list(container.items()):
+            if _isCodeModule(inst):
+                walk(inst)
+                kept.append(inst)
+                continue
+            if _isFullLgkmDrain(inst):
+                if getattr(inst, "waitAll", False):
+                    state["zero"] = True
+                    kept.append(inst)
+                    continue
+                if state["zero"]:
+                    if inst.vlcnt >= 0 or inst.vscnt >= 0:
+                        inst.dscnt = -1
+                        inst.kmcnt = -1
+                        kept.append(inst)
+                    continue
+                state["zero"] = True
+                kept.append(inst)
+                continue
+            if _isWaitCnt(inst) and (inst.dscnt > 0 or inst.kmcnt > 0):
+                state["zero"] = False
+            elif _mayIncrementLgkm(inst) or _isControlFlow(inst):
+                state["zero"] = False
+            kept.append(inst)
+        container.setItems(kept)
+
+    walk(module)
+    return module
+
+
 _MAX_VM_COUNT = 63
 
 

@@ -6057,6 +6057,92 @@ class TestMxfp8BodyPasses:
         comments = [inst.comment for inst in nll.flatitems()]
         assert "nll-vm" in comments and "nll-open" in comments
 
+    def test_dominated_lgkmcnt_is_dropped(self):
+        from rocisa.code import Module
+        from rocisa.container import DSModifiers, vgpr
+        from rocisa.instruction import DSLoadB128, SWaitCnt
+        from tensilelite.Components.Subtile.SchedulePasses import (
+            dropDominatedLgkmWaits)
+
+        self._gfx950()
+        inner = Module()
+        inner.add(SWaitCnt(dscnt=0, comment="first"))
+        inner.add(DSLoadB128(
+            dst=vgpr(20, 4), src=vgpr(7), ds=DSModifiers(offset=0),
+            comment="B MT=n tile=4 K=0 read=0"))
+        inner.add(SWaitCnt(dscnt=0, comment="second"))
+        outer = Module()
+        outer.add(inner)
+        outer.add(SWaitCnt(dscnt=0, comment="third"))
+        outer.add(SWaitCnt(dscnt=2, comment="partial"))
+        outer.add(SWaitCnt(dscnt=0, comment="after-partial"))
+        both = SWaitCnt(dscnt=0, vlcnt=4, comment="lgkm-and-vm")
+        outer.add(both)
+
+        dropDominatedLgkmWaits(outer)
+
+        assert [inst.comment for inst in outer.flatitems()] == [
+            "first", "B MT=n tile=4 K=0 read=0", "second",
+            "partial", "after-partial", "lgkm-and-vm",
+        ]
+        assert both.dscnt == -1
+        assert both.vlcnt == 4
+
+    def test_exit_region_drops_a_wait_that_retires_nothing(self):
+        from types import SimpleNamespace
+        from rocisa.code import Label, Module
+        from rocisa.instruction import SWaitCnt
+
+        self._gfx950()
+        main = Module("MAINLOOP_C0")
+        main.add(SWaitCnt(dscnt=0, comment="main-drain"))
+        main.add(SWaitCnt(dscnt=0, comment="main-dominated"))
+        exitC0 = Module("NGLL_C0")
+        exitC0.add(Label("ExitC0", ""))
+        exitC0.add(SWaitCnt(dscnt=0, comment="at-entry"))
+        exitC0.add(self._read("A MT=n tile=4 K=0 read=0"))
+        exitC0.add(SWaitCnt(dscnt=0, comment="retires-read"))
+        exitC0.add(SWaitCnt(dscnt=0, comment="retires-nothing"))
+        both = SWaitCnt(dscnt=0, vlcnt=2, comment="lgkm-and-vm")
+        exitC0.add(both)
+        outer = Module()
+        outer.add(main)
+        outer.add(exitC0)
+        scheduler = SimpleNamespace(
+            halfDisjoint=True, _regionLabels={"MAINLOOP_C0", "NGLL_C0"})
+
+        LogicalScheduler._dropExitDominatedLgkmWaits(scheduler, outer)
+
+        assert [inst.comment for inst in main.flatitems()] == [
+            "main-drain", "main-dominated"]
+        assert [getattr(inst, "comment", "") for inst in exitC0.flatitems()][1:] == [
+            "at-entry", "A MT=n tile=4 K=0 read=0", "retires-read", "lgkm-and-vm"]
+        assert both.dscnt == -1 and both.vlcnt == 2
+
+    def test_dominated_wait_at_a_join_stays(self):
+        from rocisa.code import Label, Module
+        from rocisa.instruction import SCBranchSCC1, SWaitCnt
+        from tensilelite.Components.Subtile.SchedulePasses import (
+            dropDominatedLgkmWaits)
+
+        self._gfx950()
+        join = Label("Join", "")
+        region = Module("NLL_C0")
+        region.add(self._read("A MT=n tile=4 K=0 read=0"))
+        region.add(SCBranchSCC1(labelName=join.getLabelName(), comment="read-in-flight"))
+        region.add(SWaitCnt(dscnt=0, comment="fallthrough-drain"))
+        region.add(SWaitCnt(dscnt=0, comment="dominated"))
+        region.add(join)
+        region.add(SWaitCnt(dscnt=0, comment="at-join"))
+        region.add(SCBranchSCC1(labelName=join.getLabelName(), comment="branch"))
+        region.add(SWaitCnt(dscnt=0, comment="after-branch"))
+
+        dropDominatedLgkmWaits(region)
+
+        assert [getattr(inst, "comment", "") for inst in region.flatitems()
+                if isinstance(inst, SWaitCnt)] == [
+            "fallthrough-drain", "at-join", "after-branch"]
+
 
 class TestMainLoopLdsReads:
     """checkMainLoopLdsReads: reads of LDS the loop loads wait for the load
