@@ -5679,6 +5679,7 @@ class LogicalScheduler:
             issueSaluFirst,
             keepValuBehindLeader,
             lateScaleReadsPrecedeSecondHalf,
+            mxFollowerSlots,
             placeTailScaleRefreshes,
             readInOpeningBarrierGap,
             relaxWaitGrForOutstandingStores,
@@ -5700,6 +5701,8 @@ class LogicalScheduler:
         minGapDsReadToWait = (_MIN_MFMA_GAP_DS_READ_TO_WAIT_GFX1250
                               if isGfx1250
                               else _MIN_MFMA_GAP_DS_READ_TO_WAIT_DEFAULT)
+        followerSlots = (mxFollowerSlots(writer.states.miLatencyLeft)
+                         if self.halfDisjoint else None)
         if self._balanced_lr_placement is not None:
             assert BALANCE_MIN_LEAD_MFMAS >= minGapDsReadToWait + 2, (
                 f"balanced LR placement window requires BALANCE_MIN_LEAD_MFMAS >= "
@@ -5796,7 +5799,8 @@ class LogicalScheduler:
                             scaleShadows=(
                                 shadow_reserve if pi in shadow_tail else None),
                             cellComments=markers.items(),
-                            crossCellReadsAllowed=self._halfCrossCellReadsAllowed))
+                            crossCellReadsAllowed=self._halfCrossCellReadsAllowed,
+                            followerSlots=followerSlots))
                         body_mfma_base += sum(
                             len(em.instructions)
                             for group_list in group_lists
@@ -5810,7 +5814,8 @@ class LogicalScheduler:
                         mfmaBase=body_mfma_base,
                         halfDisjoint=self.halfDisjoint,
                         scaleShadows=(
-                            shadow_reserve if pi in shadow_tail else None))
+                            shadow_reserve if pi in shadow_tail else None),
+                        followerSlots=followerSlots)
                     body_mfma_base += current_mfmas
                     partModule.add(scheduled)
                 else:
@@ -5889,7 +5894,7 @@ class LogicalScheduler:
                 * self.config.numSubIterK
                 for r in map(self._partition_tile_range, shadow_tail))
             leftovers = placeTailScaleRefreshes(
-                module, shadow_entries, finalPartitionMfmas)
+                module, shadow_entries, finalPartitionMfmas, followerSlots)
             if label.startswith("MAINLOOP"):
                 assert leftovers is not None, \
                     "no barrier in the loop tail for the entry scale reads"
@@ -5986,15 +5991,15 @@ class LogicalScheduler:
             if barrier_gap_reads:
                 readInOpeningBarrierGap(module, lr_reads(is_data_lr))
             issueSaluFirst(module)
-            keepValuBehindLeader(module)
+            keepValuBehindLeader(module, followerSlots)
             # C1 still places scale refreshes in C0, so C0 is final only here.
             if barrier_gap_reads:
                 readInOpeningBarrierGap(self._mainloopC0Schedule, self._mainloopC0DataReads)
-                keepValuBehindLeader(self._mainloopC0Schedule)
+                keepValuBehindLeader(self._mainloopC0Schedule, followerSlots)
         if self._entryScaleSpill and self._followsLoopTail(label):
             self._placeEntryScaleSpill(module, self._entryScaleSpill)
             if self.halfDisjoint:
-                keepValuBehindLeader(module)
+                keepValuBehindLeader(module, followerSlots)
         return module
 
     def _followsLoopTail(self, label) -> bool:

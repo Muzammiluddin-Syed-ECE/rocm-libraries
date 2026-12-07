@@ -366,18 +366,22 @@ class _SlotPlacer:
 # gfx1250 needs a larger gap (8); other archs use 4.
 _MIN_MFMA_GAP_DS_READ_TO_WAIT_DEFAULT = 4
 _MIN_MFMA_GAP_DS_READ_TO_WAIT_GFX1250 = 8
-# gfx950 MXFP8 MFMA: total latency = 32 cycles = 8 quad-cycles.
-# MXMFMAInstruction.getIssueLatency() returns this total (matrixInstM / mi_divisor).
-# Of those 8 quads, three are unavailable to the scheduler:
-#   _MX_ISSUE_QUADS:         1 quad blocked immediately after MFMA issues (miIssueLatency)
-#   _MX_SYNC_BUFFER_QUADS:   1 quad reserved to prevent sync stall (miLatencyBuffer)
-#   _MX_SCALE_PRELOAD_QUADS: 1 quad consumed by the LD_PRELOAD for scale factors
-# Leaving 5 follower slots per interval.  ds_reads count toward two per
-# interval, or three when denseToFit says a two-read schedule cannot fit.
-_MX_ISSUE_QUADS         = 1
-_MX_SYNC_BUFFER_QUADS   = 1
-_MX_SCALE_PRELOAD_QUADS = 1
-_MXFP8_FOLLOWER_SLOTS   = 5  # = getIssueLatency() - _MX_ISSUE_QUADS - _MX_SYNC_BUFFER_QUADS - _MX_SCALE_PRELOAD_QUADS
+# The LD_SCALE half of v_mfma_scale (V_MFMA_LD_SCALE_B32) loads the per-block
+# E8M0 scales ahead of every MXFP MFMA and takes one quad-cycle of its interval.
+_MX_LD_SCALE_QUADS = 1
+
+
+def mxFollowerSlots(miLatencyLeft: int) -> int:
+    """Follower slots of one MXFP MFMA interval.
+
+    miLatencyLeft is KernelWriter's states.miLatencyLeft, the quad-cycles
+    its MFMA latency model leaves for other instructions; LD_SCALE takes
+    one more."""
+    return miLatencyLeft - _MX_LD_SCALE_QUADS
+
+
+# Every ds_read counts toward two per interval, or three when denseToFit
+# says a two-read schedule cannot fit.
 _MXFP8_DATA_DS_READS = 2
 _MXFP8_DATA_DS_READ_OVERFLOW = 3
 # A half-disjoint cell holds at most this many consecutive MFMA gaps
@@ -452,7 +456,7 @@ _SCALE_SHADOW_TIERS = (
 def placeScaleShadowReads(
         entries, gaps, start, base=0, backEdge=None,
         tiers=_SCALE_SHADOW_TIERS,
-        avoid=(), taken=()):
+        avoid=(), taken=(), *, followerSlots):
     """Choose the C1 MFMA gap of each C0-entry scale refresh.
 
     ``gaps[i]`` holds the instructions after body MFMA ``base + i``, and
@@ -490,8 +494,8 @@ def placeScaleShadowReads(
         if not shareLoad and any(_isDtlLoad(x) or _isM0Update(x) for x in group):
             return False
         if readCap is None:
-            return not group and reserved[index] < _MXFP8_FOLLOWER_SLOTS
-        if len(group) + reserved[index] >= _MXFP8_FOLLOWER_SLOTS:
+            return not group and reserved[index] < followerSlots
+        if len(group) + reserved[index] >= followerSlots:
             return False
         return sum(map(_isDsRead, group)) + reserved[index] < readCap
 
@@ -515,7 +519,7 @@ def placeScaleShadowReads(
     return placed, unplaced
 
 
-def placeTailScaleRefreshes(schedule, entries, finalPartitionMfmas):
+def placeTailScaleRefreshes(schedule, entries, finalPartitionMfmas, followerSlots):
     """Put a body's C0-entry scale refreshes in its tail MFMA shadows.
 
     The logical schedule places the reads in the body's last partition;
@@ -558,7 +562,8 @@ def placeTailScaleRefreshes(schedule, entries, finalPartitionMfmas):
     if not barrierShadows:
         return None
     placements, leftovers = placeScaleShadowReads(
-        entries, followers, barrierShadows[-1], backEdge=len(followers) - 1)
+        entries, followers, barrierShadows[-1], backEdge=len(followers) - 1,
+        followerSlots=followerSlots)
     lastReader = _lastScaleReaders(mfmas)
     for target, entry in placements:
         # Checked against the scheduled MFMA order, not the logical last use.
@@ -1696,7 +1701,7 @@ def _pullBackValus(leaves, gaps, mfmaAt, gapIndex, run, maxInstructions,
     return True
 
 
-def keepValuBehindLeader(module, maxInstructions=_MXFP8_FOLLOWER_SLOTS):
+def keepValuBehindLeader(module, maxInstructions):
     """Keep every VALU of a half-disjoint body inside its MFMA interval:
     behind another instruction, out of direct-to-LDS gaps, and not behind
     a wait or a barrier unless a body too dense for anything else runs
@@ -2092,7 +2097,7 @@ def _requestBundles(requests):
 def _scheduleHalfDisjointCell(
         emittedModules, pathOrders, preMfmaOrders, mfmas,
         minGapDsReadToWait, mfmaBase=0,
-        scaleShadows=None, commentsTakeSlots=None):
+        scaleShadows=None, commentsTakeSlots=None, *, followerSlots):
     """Schedule one partition of a half-disjoint body.
 
     The VMEM wait, local-read drain, and barrier that open a half follow
@@ -2131,7 +2136,7 @@ def _scheduleHalfDisjointCell(
             return _scheduleHalfDisjointCell(
                 emittedModules, pathOrders, preMfmaOrders, mfmas,
                 minGapDsReadToWait, mfmaBase,
-                scaleShadows, slotted)
+                scaleShadows, slotted, followerSlots=followerSlots)
 
         detached = build(False)
         slotted = build(True)
@@ -2139,10 +2144,7 @@ def _scheduleHalfDisjointCell(
             return slotted
         return build(False)
 
-    spi = (mfmas[0].getIssueLatency()
-           - _MX_ISSUE_QUADS
-           - _MX_SYNC_BUFFER_QUADS
-           - _MX_SCALE_PRELOAD_QUADS)
+    spi = followerSlots
     syncItems, prefix, reads, requests, others = _splitHalfDisjointCell(
         emittedModules, pathOrders, preMfmaOrders, mfmas)
 
@@ -2254,7 +2256,8 @@ def _scheduleHalfDisjointCell(
             scaleShadows,
             [[inst for _, inst in prefix]] + [intervalInsts(i) for i in range(intervals)],
             firstInterval + 1 if opensHalf else 0, base=mfmaBase - 1,
-            tiers=[tier for tier in _SCALE_SHADOW_TIERS if not tier[0]])
+            tiers=[tier for tier in _SCALE_SHADOW_TIERS if not tier[0]],
+            followerSlots=spi)
         spare = sum(
             loadable(interval) and sum(map(_isDsRead, intervalInsts(interval)))
             <= _MXFP8_DATA_DS_READ_OVERFLOW
@@ -2840,7 +2843,7 @@ def checkMainLoopLdsReads(bodies, origins, repeats=2):
 
 def _scheduleHalfDisjointHalf(
         cells, minGapDsReadToWait, mfmaBase=0,
-        scaleShadows=None, cellComments=(), crossCellReads=False):
+        scaleShadows=None, cellComments=(), crossCellReads=False, *, followerSlots):
     """Schedule every partition cell of one half-disjoint half together.
 
     cells holds (emittedModules, pathOrders, preMfmaOrders, mfmas) per cell
@@ -2878,12 +2881,7 @@ def _scheduleHalfDisjointHalf(
     would reorder a cross-cell dependency; the caller then schedules each
     cell on its own.
     """
-    # Caller guarantees _isMx8Schedule for every cell; all MFMAs share the same latency.
-    first_mfma = cells[0][3][0]
-    spi = (first_mfma.getIssueLatency()
-           - _MX_ISSUE_QUADS
-           - _MX_SYNC_BUFFER_QUADS
-           - _MX_SCALE_PRELOAD_QUADS)
+    spi = followerSlots
     modules, mfmas, starts, split, orders, cellOf = [], [], [], [], [], {}
     for c, (emitted, pathOrders, preMfmaOrders, cellMfmas) in enumerate(cells):
         if len(cellMfmas) < 2:
@@ -2990,7 +2988,8 @@ def _scheduleHalfDisjointHalf(
             _isBarrier(inst) for _, inst in syncItems) else 0
         shadowTiers = [tier for tier in _SCALE_SHADOW_TIERS if not tier[0]]
         reservedShadows, scaleShadows[:] = placeScaleShadowReads(
-            scaleShadows, shadowGaps, shadowStart, base=mfmaBase - 1, tiers=shadowTiers)
+            scaleShadows, shadowGaps, shadowStart, base=mfmaBase - 1, tiers=shadowTiers,
+            followerSlots=spi)
         reads = sum(_isDsRead(inst) for c in range(len(cells)) for _, inst in split[c][2])
         spare = sum(map(memoryGap, range(firstInterval, intervals))) - sum(
             _isBufferLoad(inst) for c in range(len(cells)) for _, inst in split[c][3]
@@ -3008,7 +3007,7 @@ def _scheduleHalfDisjointHalf(
                 [entry for _, entry in displaced], shadowGaps, shadowStart,
                 base=mfmaBase - 1, tiers=shadowTiers,
                 avoid={i + 1 for i in range(intervals) if memoryGap(i)},
-                taken=[g for g, _ in kept])
+                taken=[g for g, _ in kept], followerSlots=spi)
             moved = {id(entry) for _, entry in elsewhere}
             kept += elsewhere + [
                 (gap, entry) for gap, entry in displaced if id(entry) not in moved]
@@ -3550,7 +3549,7 @@ def instructionScheduleHalf(
         emittedLists, minGapDsReadToWait=_MIN_MFMA_GAP_DS_READ_TO_WAIT_DEFAULT,
         mfmaBase: int = 0, scaleShadows=None,
         cellComments=(),
-        crossCellReadsAllowed: bool = True):
+        crossCellReadsAllowed: bool = True, *, followerSlots):
     """Schedule the partition cells of one half-disjoint MXFP8 half.
 
     emittedLists holds each cell's emitted modules in issue order and
@@ -3587,7 +3586,7 @@ def instructionScheduleHalf(
             return None
         return _scheduleHalfDisjointHalf(
             cells, minGapDsReadToWait, mfmaBase,
-            shadows, cellComments, crossCellReads)
+            shadows, cellComments, crossCellReads, followerSlots=followerSlots)
 
     def alone(shadows):
         result = Module()
@@ -3596,7 +3595,8 @@ def instructionScheduleHalf(
             if c:
                 result.add(cellComments[c - 1])
             result.add(_scheduleHalfDisjointCell(
-                *cell, minGapDsReadToWait, base, shadows))
+                *cell, minGapDsReadToWait, base, shadows,
+                followerSlots=followerSlots))
             base += len(cell[3])
         return result
 
@@ -3633,7 +3633,8 @@ def instructionSchedule(emittedModules, multiDU: bool = False,
                       partitionPrefetch: bool = False,
                       mfmaBase: int = 0,
                       halfDisjoint: bool = False,
-                      scaleShadows=None):
+                      scaleShadows=None,
+                      followerSlots=None):
     """Interleave non-MFMA instructions between MFMAs using 2 slots/interval.
 
     Rules (shared):
@@ -3667,7 +3668,8 @@ def instructionSchedule(emittedModules, multiDU: bool = False,
             and _isMx8Schedule(mfmas)):
         return _scheduleHalfDisjointCell(
             emittedModules, pathOrders, preMfmaOrders, mfmas,
-            minGapDsReadToWait, mfmaBase, scaleShadows)
+            minGapDsReadToWait, mfmaBase, scaleShadows,
+            followerSlots=followerSlots)
 
     def _emitPreMfma(result):
         for order in preMfmaOrders:
