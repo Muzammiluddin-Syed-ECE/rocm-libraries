@@ -1100,6 +1100,9 @@ class LogicalScheduler:
         # The entry scale reads the loop tail had no gap for: the next C0 and
         # the NGLL behind the loop take them.
         self._entryScaleSpill = None
+        # Local-read drains the half schedulers relaxed in this kernel, for
+        # dropRelaxedFencesThatRetireNothing.
+        self._relaxedFences = []
         self._ngll_emitted: Optional[EmittedSchedule] = None
         self._nll_emitted: Optional[EmittedSchedule] = None
         # The four-deep tail (see build_tail_merged) and the scheduler that
@@ -5727,7 +5730,8 @@ class LogicalScheduler:
                                 shadow_reserve if pi in shadow_tail else None),
                             cellComments=markers.items(),
                             crossCellReadsAllowed=self._halfCrossCellReadsAllowed,
-                            followerSlots=followerSlots))
+                            followerSlots=followerSlots,
+                            relaxedFences=self._relaxedFences))
                         body_mfma_base += sum(
                             len(em.instructions)
                             for group_list in group_lists
@@ -8011,8 +8015,7 @@ class LogicalScheduler:
         assert self._emitter is not None, \
             "populate_instructions() must be called first"
 
-        from .InstructionScheduler import clearRelaxedFenceMarks
-        clearRelaxedFenceMarks()
+        self._relaxedFences = []
         self._preloopSchedule = None
         self._mainLoopOrigins = {}
         self._entryScaleSpill = None
@@ -8239,8 +8242,9 @@ class LogicalScheduler:
         module.add(endLabel)
         if self.halfDisjoint:
             from .InstructionScheduler import dropRelaxedFencesThatRetireNothing
-            dropRelaxedFencesThatRetireNothing(self._mainLoopBodies(mainloop))
-        clearRelaxedFenceMarks()
+            dropRelaxedFencesThatRetireNothing(
+                self._mainLoopBodies(mainloop), self._relaxedFences)
+        self._relaxedFences = []
         self._dropRedundantExitSyncs(writer, kernel, module, firstExitItem)
         self._checkPreloopDeferredMt0(module, mainloop)
         if self.halfDisjoint:
