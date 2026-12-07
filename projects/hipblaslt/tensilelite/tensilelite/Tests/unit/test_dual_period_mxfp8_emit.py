@@ -1430,3 +1430,17 @@ def test_streamk_local_start_is_asserted_on_a_scale_epoch():
 
 def test_streamk_epoch_assert_is_absent_without_asserts(persistent_src):
     assert _EPOCH_ASSERT not in persistent_src
+
+
+def test_nll_keeps_a_barrier_behind_its_last_lds_read(every_src):
+    """The next macro tile's loads overwrite the LDS the NLL reads, so the NLL
+    ends its reads with a barrier (build_nll keepLastSync)."""
+    names = re.findall(r"^/\* (NLL_C\d+) start \*/$", every_src, re.M)
+    assert names
+    for name in names:
+        body = [c.split()[0] for c in _region_lines(every_src, name)
+                if c and not c.startswith("/*")]
+        reads = [k for k, op in enumerate(body) if op.startswith("ds_read")]
+        barriers = [k for k, op in enumerate(body) if op == "s_barrier"]
+        assert reads, name
+        assert barriers and barriers[-1] > reads[-1], name

@@ -4216,7 +4216,7 @@ class LogicalScheduler:
         # "keep the last write-protection sync" decision below can see the
         # whole body.
         pending: List[Tuple[int, list, set]] = []
-        all_zeroed_wait_gr_ids = set()  # accumulated for preemptive sync removal
+        write_syncs = []  # (index into pending, sync module), in emission order
         numK = self.config.numSubIterK
         for pi, partition_emitted in enumerate(self._emitted):
             for k, emitted in enumerate(partition_emitted):
@@ -4252,18 +4252,25 @@ class LogicalScheduler:
                 # downstream before-links to the WaitGROp's own predecessor,
                 # preserving all ordering constraints without emitting a
                 # spurious vmcnt(0) instruction at runtime.
+                zeroed = set()
                 for em in new_emitted:
                     if em.opType == 'wait_gr' and em.moduleId not in removed:
                         em.source.wait_gr_counts = WaitGRCounts()
                         em.source.wait_gr_counts_by_unroll = None
-                        all_zeroed_wait_gr_ids.add(em.moduleId)
-                        removed.add(em.moduleId)
+                        zeroed.add(em.moduleId)
 
-                # Find Sync modules paired with removed ops
+                # Find Sync modules paired with removed ops. A sync behind a
+                # zeroed WaitGR is a write-protection sync: those are decided
+                # below, once the whole body is known, so the last one can stay.
                 for em in new_emitted:
                     if em.opType == 'sync' and em.before is not None \
                             and em.before in removed:
                         removed.add(em.moduleId)
+                write_syncs.extend(
+                    (len(pending), em) for em in new_emitted
+                    if em.opType == 'sync' and em.moduleId not in removed
+                    and em.before in zeroed)
+                removed |= zeroed
 
                 # Remove WaitLR if no LR remains in this subIterK
                 # but keep WaitLR ops that non-removed modules depend on
@@ -4282,13 +4289,7 @@ class LogicalScheduler:
         # Preemptively remove write-protection syncs: their before-link points
         # to a zeroed WaitGR, meaning the GR phase they protected is absent in
         # NLL. LDS/MFMA ordering syncs (before = wait_lr) are unaffected.
-        gr_syncs = [
-            (idx, em)
-            for idx, (_, new_emitted, removed) in enumerate(pending)
-            for em in new_emitted
-            if em.opType == 'sync' and em.moduleId not in removed
-            and em.before is not None and em.before in all_zeroed_wait_gr_ids
-        ]
+        gr_syncs = write_syncs
         for idx, em in (gr_syncs if not keepLastSync else gr_syncs[:-1]):
             pending[idx][2].add(em.moduleId)
 
