@@ -964,10 +964,10 @@ def idle_partition_src(request):
 def test_main_loop_lds_checks_run_during_a_half_disjoint_build():
     """checkMainLoopLdsOverwrites/Reads are invoked on a half-disjoint emit.
     Guards against the call sites being dropped from the scheduler."""
-    from tensilelite.Components.Subtile import InstructionScheduler
+    from tensilelite.Components.Subtile import ScheduleChecks
     seen = set()
-    real_reads = InstructionScheduler.checkMainLoopLdsReads
-    real_over = InstructionScheduler.checkMainLoopLdsOverwrites
+    real_reads = ScheduleChecks.checkMainLoopLdsReads
+    real_over = ScheduleChecks.checkMainLoopLdsOverwrites
 
     def spy_reads(*a, **k):
         seen.add("reads")
@@ -978,8 +978,8 @@ def test_main_loop_lds_checks_run_during_a_half_disjoint_build():
         return real_over(*a, **k)
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(InstructionScheduler, "checkMainLoopLdsReads", spy_reads)
-        mp.setattr(InstructionScheduler, "checkMainLoopLdsOverwrites", spy_over)
+        mp.setattr(ScheduleChecks, "checkMainLoopLdsReads", spy_reads)
+        mp.setattr(ScheduleChecks, "checkMainLoopLdsOverwrites", spy_over)
         _emit_dual_period_kernel()
     assert seen == {"reads", "overwrites"}
 
@@ -1028,7 +1028,7 @@ def test_an_exit_body_that_reads_before_its_barrier_fails_codegen():
     the two C0 exit paths (NGLL_C0 and NLL_C0); we confirm it is not bypassed.
     """
     from tensilelite.Components.Subtile.LogicalScheduler import LogicalScheduler
-    from tensilelite.Components.Subtile.InstructionScheduler import checkMainLoopLdsReads
+    from tensilelite.Components.Subtile.ScheduleChecks import checkMainLoopLdsReads
 
     counts = []
     orig = LogicalScheduler._exitPaths
@@ -1128,14 +1128,16 @@ def test_entry_scales_spill_into_the_next_c0_when_the_tail_has_no_gap(mi, region
     the end of the NGLL copies ahead of NLL_C0, and every MFMA still reads
     its own epoch."""
     from mxfp8_scale_provenance import Kernel
-    from tensilelite.Components.Subtile import InstructionScheduler
+    from tensilelite.Components.Subtile import InstructionScheduler, SchedulePasses
     place = InstructionScheduler.placeScaleShadowReads
 
     def noGap(entries, gaps, start, **kwargs):
         return place(entries, gaps, start, **dict(kwargs, tiers=()))
 
     with pytest.MonkeyPatch.context() as mp:
+        # The half schedulers and placeTailScaleRefreshes each hold the name.
         mp.setattr(InstructionScheduler, "placeScaleShadowReads", noGap)
+        mp.setattr(SchedulePasses, "placeScaleShadowReads", noGap)
         res = _codegen_kernel(mi=mi, extra={"StreamK": 3})
     assert res.err == 0, "kernel codegen failed (err=%s)" % res.err
     src = res.src
@@ -1249,8 +1251,8 @@ def test_c1_tail_takes_every_entry_refresh(late_reader_6x4_src):
 def test_preloop_drains_mt0_when_an_entry_reads_before_its_wait(monkeypatch):
     """When MAINLOOP_C0 or the NGLL could read ahead of the wait for the
     deferred loads, the MT1 arm waits for every MT0 load again."""
-    from tensilelite.Components.Subtile import InstructionScheduler
-    monkeypatch.setattr(InstructionScheduler, "readsBehindVmemWait", lambda *a, **k: False)
+    from tensilelite.Components.Subtile import ScheduleChecks
+    monkeypatch.setattr(ScheduleChecks, "readsBehindVmemWait", lambda *a, **k: False)
     src = _emit_dual_period_kernel()
     _mt0, mt1, wait, _reads = _preloop_mt1_arm(src)
     assert wait == mt1
@@ -1260,7 +1262,8 @@ def test_8x10_balanced_reads_follow_their_opening_barrier(balanced_8x10):
     """Each balanced read follows the barrier that publishes its tile. An NLL
     has dropped its opening barrier, so that is the NGLL's last one, and no LDS
     write may come between the body's entry and the read."""
-    from tensilelite.Components.Subtile.InstructionScheduler import _isBarrier, _writesLds
+    from tensilelite.Components.Subtile.InstructionPredicates import _isBarrier
+    from tensilelite.Components.Subtile.SchedulePasses import _writesLds
     for body, reads, _applied in balanced_8x10[1]:
         items = list(body.flatitems())
         at = [next(k for k, inst in enumerate(items) if inst is read) for read in reads]
@@ -1275,8 +1278,9 @@ def test_8x10_balanced_reads_have_one_covering_wait(balanced_8x10):
     """Between each balanced read and its first consumer MFMA exactly one
     lgkm wait retires it: none is missing and none is redundant."""
     from rocisa.instruction import SWaitCnt
-    from tensilelite.Components.Subtile.InstructionScheduler import (
-        _incrementsLgkm, _instructionRegisterSpans, _isMfma, _readsSpans)
+    from tensilelite.Components.Subtile.InstructionPredicates import (
+        _incrementsLgkm, _instructionRegisterSpans, _isMfma, _readsSpans,
+    )
 
     def lgkm(wait):
         counts = [c for c in (wait.dscnt, wait.kmcnt) if c >= 0]
