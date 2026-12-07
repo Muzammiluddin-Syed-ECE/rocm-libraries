@@ -366,11 +366,18 @@ class _SlotPlacer:
 # gfx1250 needs a larger gap (8); other archs use 4.
 _MIN_MFMA_GAP_DS_READ_TO_WAIT_DEFAULT = 4
 _MIN_MFMA_GAP_DS_READ_TO_WAIT_GFX1250 = 8
-# gfx950 MXFP8 MFMA is 32 cycles. The issue takes 8 and LD_PRELOAD
-# takes 4. The remaining 20 cycles are five follower slots. Every
-# ds_read counts toward two per interval, or three when denseToFit
-# says a two-read schedule cannot fit.
-_MXFP8_FOLLOWER_SLOTS = 5
+# gfx950 MXFP8 MFMA: total latency = 32 cycles = 8 quad-cycles.
+# MXMFMAInstruction.getIssueLatency() returns this total (matrixInstM / mi_divisor).
+# Of those 8 quads, three are unavailable to the scheduler:
+#   _MX_ISSUE_QUADS:         1 quad blocked immediately after MFMA issues (miIssueLatency)
+#   _MX_SYNC_BUFFER_QUADS:   1 quad reserved to prevent sync stall (miLatencyBuffer)
+#   _MX_SCALE_PRELOAD_QUADS: 1 quad consumed by the LD_PRELOAD for scale factors
+# Leaving 5 follower slots per interval.  ds_reads count toward two per
+# interval, or three when denseToFit says a two-read schedule cannot fit.
+_MX_ISSUE_QUADS         = 1
+_MX_SYNC_BUFFER_QUADS   = 1
+_MX_SCALE_PRELOAD_QUADS = 1
+_MXFP8_FOLLOWER_SLOTS   = 5  # = getIssueLatency() - _MX_ISSUE_QUADS - _MX_SYNC_BUFFER_QUADS - _MX_SCALE_PRELOAD_QUADS
 _MXFP8_DATA_DS_READS = 2
 _MXFP8_DATA_DS_READ_OVERFLOW = 3
 # A half-disjoint cell holds at most this many consecutive MFMA gaps
@@ -2132,7 +2139,10 @@ def _scheduleHalfDisjointCell(
             return slotted
         return build(False)
 
-    spi = _MXFP8_FOLLOWER_SLOTS
+    spi = (mfmas[0].getIssueLatency()
+           - _MX_ISSUE_QUADS
+           - _MX_SYNC_BUFFER_QUADS
+           - _MX_SCALE_PRELOAD_QUADS)
     syncItems, prefix, reads, requests, others = _splitHalfDisjointCell(
         emittedModules, pathOrders, preMfmaOrders, mfmas)
 
@@ -2868,7 +2878,12 @@ def _scheduleHalfDisjointHalf(
     would reorder a cross-cell dependency; the caller then schedules each
     cell on its own.
     """
-    spi = _MXFP8_FOLLOWER_SLOTS
+    # Caller guarantees _isMx8Schedule for every cell; all MFMAs share the same latency.
+    first_mfma = cells[0][3][0]
+    spi = (first_mfma.getIssueLatency()
+           - _MX_ISSUE_QUADS
+           - _MX_SYNC_BUFFER_QUADS
+           - _MX_SCALE_PRELOAD_QUADS)
     modules, mfmas, starts, split, orders, cellOf = [], [], [], [], [], {}
     for c, (emitted, pathOrders, preMfmaOrders, cellMfmas) in enumerate(cells):
         if len(cellMfmas) < 2:
