@@ -6166,6 +6166,38 @@ class TestMxfp8BodyPasses:
         assert cell is emitted[0][0]
         assert [em.opType for em in cell].count("wait_lr") == 2
 
+    @staticmethod
+    def _nllCells(*cells):
+        """One partition per cell; a cell is [(opType, before, instructions)]."""
+        from types import SimpleNamespace
+        return [[[EmittedModule(moduleId=i, before=before, instructions=list(insts),
+                                source=SimpleNamespace(kind=name))
+                  for i, (name, before, insts) in enumerate(cell)]] for cell in cells]
+
+    def test_nll_mfma_wait_goes_when_no_read_issued_since_the_last_wait(self):
+        waited = [("mfma", 1, ()), ("wait_lr", None, ())]
+        prefetch = [("mfma", 1, ()), ("wait_lr", None, ()), ("lr", None, ("read",))]
+        kept = lambda cells: [
+            [em.opType for em in part[0]].count("wait_lr")
+            for part in LogicalScheduler._dropNllWaitsWithNothingToRetire(
+                self._nllCells(*cells))]
+        # Nothing is known at the body's entry, so the first wait stays.
+        assert kept([waited, waited, waited]) == [1, 0, 0]
+        # A read behind a cell's wait is retired by the next cell's wait.
+        assert kept([prefetch, waited, waited]) == [1, 1, 0]
+
+    def test_nll_mfma_wait_stays_ahead_of_its_own_reads_and_beside_another_drain(self):
+        ownRead = [("mfma", 1, ()), ("wait_lr", 2, ()), ("lr", None, ("read",))]
+        waited = [("mfma", 1, ()), ("wait_lr", None, ())]
+        drained = [("mfma", 1, ()), ("wait_lr", None, ()), ("wait_lr", None, ()),
+                   ("sync", 2, ())]
+        kept = lambda cells: [
+            [em.opType for em in part[0]].count("wait_lr")
+            for part in LogicalScheduler._dropNllWaitsWithNothingToRetire(
+                self._nllCells(*cells))]
+        assert kept([waited, ownRead]) == [1, 1]
+        assert kept([waited, drained, waited]) == [1, 2, 1]
+
 
 class TestMainLoopLdsReads:
     """checkMainLoopLdsReads: reads of LDS the loop loads wait for the load

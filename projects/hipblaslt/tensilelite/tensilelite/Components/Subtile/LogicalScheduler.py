@@ -5665,6 +5665,8 @@ class LogicalScheduler:
             emitted_3d, shadow_entries = self._takeEntryScaleReads(emitted_3d)
         if schedule and self.halfDisjoint:
             emitted_3d = self._dropOpenerDrainsBehindMfmaWait(emitted_3d)
+            if self._isNllBody(label):
+                emitted_3d = self._dropNllWaitsWithNothingToRetire(emitted_3d)
         if schedule and (label.startswith("MAINLOOP") or self._isExitBody(label)):
             self._mainLoopOrigins.update(
                 (id(inst), (label, em.opType, em.source.tensor,
@@ -6013,6 +6015,46 @@ class LogicalScheduler:
                 if dropped:
                     em_list = LogicalScheduler._rewire_before(
                         [copy.copy(em) for em in em_list], dropped)
+                cells.append(em_list)
+            cells_3d.append(cells)
+        return cells_3d
+
+    @staticmethod
+    def _dropNllWaitsWithNothingToRetire(emitted_3d):
+        """Drop an NLL cell's MFMA wait when no read issued since the last one.
+
+        The NLL schedules each cell on its own, so no read leaves its cell.
+        A cell's reads are either ahead of its MFMA wait (the wait is ordered
+        behind them) or behind it. The wait retires nothing when no read is
+        ahead of it in its cell and none was left behind the previous wait.
+        """
+        pending = True
+        cells_3d = []
+        for partition in emitted_3d:
+            cells = []
+            for em_list in partition:
+                byId = {em.moduleId: em for em in em_list}
+                mfma = next((em for em in em_list if em.opType == "mfma"), None)
+                wait = byId.get(mfma.before) if mfma is not None else None
+                if wait is not None and wait.opType != "wait_lr":
+                    wait = None
+                ahead = set()
+                node = wait
+                while node is not None and node.moduleId not in ahead:
+                    ahead.add(node.moduleId)
+                    node = byId.get(node.before)
+                reads = [em for em in em_list if em.opType == "lr" and em.instructions]
+                readAhead = any(em.moduleId in ahead for em in reads)
+                otherDrain = any(em.opType == "wait_lr" and em is not wait for em in em_list)
+                if wait is not None and not pending and not readAhead and not otherDrain:
+                    em_list = LogicalScheduler._rewire_before(
+                        [copy.copy(em) for em in em_list], {wait.moduleId})
+                elif wait is not None:
+                    pending = False
+                else:
+                    pending = pending or bool(reads)
+                if any(em.moduleId not in ahead for em in reads) or otherDrain:
+                    pending = True
                 cells.append(em_list)
             cells_3d.append(cells)
         return cells_3d
