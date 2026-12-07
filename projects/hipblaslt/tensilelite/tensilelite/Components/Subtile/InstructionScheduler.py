@@ -1158,48 +1158,6 @@ def _isControlFlow(inst) -> bool:
             or name.startswith(("SSetPC", "SSwapPC", "SCall")))
 
 
-def dropDominatedLgkmWaits(module):
-    """Remove an lgkmcnt(0) that follows another with no new LDS or scalar load.
-
-    A count of 0 drains every outstanding ds_read and s_load. The next
-    full drain is redundant until one of those issues again. A wait that
-    also carries vmcnt keeps that half. Nothing is known at the start of
-    module, at a label (another path may join there) or after a branch.
-    """
-    state = {"zero": False}
-
-    def walk(container) -> None:
-        kept = []
-        for inst in list(container.items()):
-            if _isCodeModule(inst):
-                walk(inst)
-                kept.append(inst)
-                continue
-            if _isFullLgkmDrain(inst):
-                if getattr(inst, "waitAll", False):
-                    state["zero"] = True
-                    kept.append(inst)
-                    continue
-                if state["zero"]:
-                    if inst.vlcnt >= 0 or inst.vscnt >= 0:
-                        inst.dscnt = -1
-                        inst.kmcnt = -1
-                        kept.append(inst)
-                    continue
-                state["zero"] = True
-                kept.append(inst)
-                continue
-            if _isWaitCnt(inst) and (inst.dscnt > 0 or inst.kmcnt > 0):
-                state["zero"] = False
-            elif _mayIncrementLgkm(inst) or _isControlFlow(inst):
-                state["zero"] = False
-            kept.append(inst)
-        container.setItems(kept)
-
-    walk(module)
-    return module
-
-
 def _bodyLeaves(module):
     """(container, instruction) for every leaf of a nested module, in order."""
     out = []
@@ -2397,7 +2355,7 @@ def _issueExcess(gaps):
     issues beyond _GAP_ISSUE_BUDGET: a barrier 17 cycles, a local-read
     drain 20 while a ds_read is fewer than _MIN_MFMA_GAP_DS_READ_TO_WAIT_DEFAULT
     MFMAs old, 12 behind older ones and nothing when no LDS op issued
-    since the last drain (dropDominatedLgkmWaits removes it), a load 12,
+    since the last drain, a load 12,
     a VALU 4 plus 8 when it opens the gap, anything else 4. More than
     _SALU_BURST SALUs add 6, a load beside a barrier or wait 20, every
     load past _MXFP8_MAX_DTL_RUN in a row 23, and every ds_read past the

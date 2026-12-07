@@ -5574,71 +5574,12 @@ class TestMxfp8BodyPasses:
         ri.init((9, 5, 0), asm)
         ri.setKernel((9, 5, 0), 64)
 
-    def test_dominated_lr_wait_is_dropped(self):
-        """A wait_lr immediately following another wait_lr with no intervening lr is dominated."""
-        from types import SimpleNamespace
-
-        def _wlr(mid):
-            return EmittedModule(moduleId=mid, source=WaitLROp())
-
-        def _lr(mid):
-            return EmittedModule(moduleId=mid, source=SimpleNamespace(kind='lr'))
-
-        # P0S0: wait_lr(0), lr(1), wait_lr(2) — both drains kept (lr intervenes)
-        # P0S1: wait_lr(3) — dominated (no lr since wait_lr(2))
-        sched = [[
-            [_wlr(0), _lr(1), _wlr(2)],
-            [_wlr(3)],
-        ]]
-        LogicalScheduler._drop_dominated_lr_waits_sched(sched)
-        assert [em.moduleId for em in sched[0][0]] == [0, 1, 2]
-        assert sched[0][1] == []
-
     @staticmethod
     def _read(comment):
         from rocisa.container import DSModifiers, vgpr
         from rocisa.instruction import DSLoadB128
         return DSLoadB128(dst=vgpr(20, 4), src=vgpr(7), ds=DSModifiers(offset=0),
                           comment=comment)
-
-    def test_exit_schedule_drops_wait_that_retires_nothing(self):
-        """In a multi-partition schedule the dominance state carries across partitions."""
-        from types import SimpleNamespace
-
-        def _wlr(mid):
-            return EmittedModule(moduleId=mid, source=WaitLROp())
-
-        def _lr(mid):
-            return EmittedModule(moduleId=mid, source=SimpleNamespace(kind='lr'))
-
-        # P0S0: wait_lr(0) → drained=True
-        # P1S0: wait_lr(1) → dominated (no lr since P0S0's wait_lr)
-        # P1S1: lr(2), wait_lr(3) → lr resets drained; wait_lr(3) not dominated
-        # P1S2: wait_lr(4) → dominated
-        sched = [
-            [[_wlr(0)]],
-            [[_wlr(1)], [_lr(2), _wlr(3)], [_wlr(4)]],
-        ]
-        LogicalScheduler._drop_dominated_lr_waits_sched(sched)
-        assert [em.moduleId for em in sched[0][0]] == [0]
-        assert sched[1][0] == []
-        assert [em.moduleId for em in sched[1][1]] == [2, 3]
-        assert sched[1][2] == []
-
-    def test_lr_between_drains_prevents_removal(self):
-        """An lr between two wait_lr ops prevents the second from being dominated."""
-        from types import SimpleNamespace
-
-        def _wlr(mid):
-            return EmittedModule(moduleId=mid, source=WaitLROp())
-
-        def _lr(mid):
-            return EmittedModule(moduleId=mid, source=SimpleNamespace(kind='lr'))
-
-        # [lr(0), wait_lr(1), lr(2), wait_lr(3)]: neither wait_lr dominated
-        sched = [[[_lr(0), _wlr(1), _lr(2), _wlr(3)]]]
-        LogicalScheduler._drop_dominated_lr_waits_sched(sched)
-        assert [em.moduleId for em in sched[0][0]] == [0, 1, 2, 3]
 
     def test_relaxed_fence_that_retires_nothing_is_dropped(self):
         from rocisa.code import Label, Module
@@ -5792,71 +5733,6 @@ class TestMxfp8BodyPasses:
         return BufferLoadB128(dst=None, vaddr=vgpr(0), saddr=sgpr(srd, 4), soffset=0,
                               mubuf=MUBUFModifiers(offen=True, lds=True), comment=comment)
 
-    def test_exit_syncs_drop_zero_wait_and_sync_when_settled(self):
-        """A zero-count wait_gr and sync are both dominated when the initial state is settled."""
-        def _wgr(mid, all_zero=True, force=False):
-            counts = WaitGRCounts() if all_zero else WaitGRCounts(A=1)
-            return EmittedModule(moduleId=mid,
-                                 source=WaitGROp(wait_gr_counts=counts, force_drain=force))
-
-        def _sync(mid):
-            return EmittedModule(moduleId=mid, source=SyncOp())
-
-        sched = [[[_wgr(0), _sync(1)]]]
-        LogicalScheduler._drop_redundant_exit_syncs_sched(sched, initial_settled=True)
-        assert sched[0][0] == []
-
-    def test_exit_syncs_keep_sync_after_gr(self):
-        """A sync after a gr op is kept even when the initial state is settled."""
-        from types import SimpleNamespace
-
-        def _wgr(mid, all_zero=True):
-            counts = WaitGRCounts() if all_zero else WaitGRCounts(A=1)
-            return EmittedModule(moduleId=mid, source=WaitGROp(wait_gr_counts=counts))
-
-        def _gr(mid):
-            return EmittedModule(moduleId=mid, source=SimpleNamespace(kind='gr'))
-
-        def _sync(mid):
-            return EmittedModule(moduleId=mid, source=SyncOp())
-
-        # wgr(0) is dominated; gr(1) unsettles state; sync(2) kept
-        sched = [[[_wgr(0), _gr(1), _sync(2)]]]
-        LogicalScheduler._drop_redundant_exit_syncs_sched(sched, initial_settled=True)
-        assert [em.moduleId for em in sched[0][0]] == [1, 2]
-
-    def test_exit_syncs_drop_opening_when_initially_settled(self):
-        """An opening wait_gr+sync pair that is redundant given initial_settled=True is removed."""
-        def _wgr(mid, all_zero=True):
-            counts = WaitGRCounts() if all_zero else WaitGRCounts(A=1)
-            return EmittedModule(moduleId=mid, source=WaitGROp(wait_gr_counts=counts))
-
-        def _sync(mid):
-            return EmittedModule(moduleId=mid, source=SyncOp())
-
-        # Two-partition schedule: initial_settled=True propagates across partitions.
-        sched = [
-            [[_wgr(0), _sync(1)]],
-            [[_wgr(2), _sync(3)]],
-        ]
-        LogicalScheduler._drop_redundant_exit_syncs_sched(sched, initial_settled=True)
-        assert sched[0][0] == []
-        assert sched[1][0] == []
-
-    def test_exit_syncs_keep_opening_when_not_initially_settled(self):
-        """When initial_settled=False a zero wait_gr+sync opening is not dominated."""
-        def _wgr(mid, all_zero=True):
-            counts = WaitGRCounts() if all_zero else WaitGRCounts(A=1)
-            return EmittedModule(moduleId=mid, source=WaitGROp(wait_gr_counts=counts))
-
-        def _sync(mid):
-            return EmittedModule(moduleId=mid, source=SyncOp())
-
-        sched = [[[_wgr(0), _sync(1)]]]
-        LogicalScheduler._drop_redundant_exit_syncs_sched(sched, initial_settled=False)
-        # wgr: vm=None → not dominated, vm=0, settled=False; sync: not settled → not dominated
-        assert [em.moduleId for em in sched[0][0]] == [0, 1]
-
     def test_loads_after_branch_counts_up_to_the_next_wait(self):
         from rocisa.code import Module
         from rocisa.instruction import SCBranchSCC1, SWaitCnt
@@ -5904,107 +5780,6 @@ class TestMxfp8BodyPasses:
         preloop.add(SWaitCnt(vlcnt=0, comment="other arm"))
         with pytest.raises(AssertionError, match="no VMEM wait"):
             loadsAfterBranch(preloop, "label_SubtilePreloopNoMT1")
-
-    def test_exit_syncs_keep_sync_behind_nonzero_wait_gr(self):
-        """A zero wait_gr settles state; a non-zero one does not, and keeps the following sync."""
-        def _wgr(mid, all_zero=True):
-            counts = WaitGRCounts() if all_zero else WaitGRCounts(A=1)
-            return EmittedModule(moduleId=mid, source=WaitGROp(wait_gr_counts=counts))
-
-        def _sync(mid):
-            return EmittedModule(moduleId=mid, source=SyncOp())
-
-        # Zero wgr: initial_settled=True → wgr dominated; settled stays True → sync dominated
-        sched_zero = [[[_wgr(0, all_zero=True), _sync(1)]]]
-        LogicalScheduler._drop_redundant_exit_syncs_sched(sched_zero, initial_settled=True)
-        assert sched_zero[0][0] == []
-
-        # Non-zero wgr: wgr not dominated (else branch), vm=None, settled=False → sync kept
-        sched_nonzero = [[[_wgr(0, all_zero=False), _sync(1)]]]
-        LogicalScheduler._drop_redundant_exit_syncs_sched(sched_nonzero, initial_settled=True)
-        assert [em.moduleId for em in sched_nonzero[0][0]] == [0, 1]
-
-    def test_exit_syncs_drops_all_settled_syncs(self):
-        """All syncs that follow a zero wait_gr while settled are dominated, including the last.
-
-        This is more aggressive than the assembly-level dropRedundantExitSyncs which
-        conservatively kept the last barrier; at the logical level there are no DMA
-        writes in halfDisjoint NGLL/NLL so all barriers are redundant.
-        """
-        def _wgr(mid, all_zero=True):
-            counts = WaitGRCounts() if all_zero else WaitGRCounts(A=1)
-            return EmittedModule(moduleId=mid, source=WaitGROp(wait_gr_counts=counts))
-
-        def _sync(mid):
-            return EmittedModule(moduleId=mid, source=SyncOp())
-
-        # Three slots: initial_settled=True → all six modules dominated
-        sched = [[
-            [_wgr(0), _sync(1)],
-            [_wgr(2), _sync(3)],
-            [_wgr(4), _sync(5)],
-        ]]
-        LogicalScheduler._drop_redundant_exit_syncs_sched(sched, initial_settled=True)
-        assert sched[0][0] == []
-        assert sched[0][1] == []
-        assert sched[0][2] == []
-
-    def test_exit_syncs_keeps_sync_after_global_read(self):
-        """A gr op marks vm unsettled; a sync following it in the next slot is not dominated."""
-        from types import SimpleNamespace
-
-        def _wgr(mid, all_zero=True):
-            counts = WaitGRCounts() if all_zero else WaitGRCounts(A=1)
-            return EmittedModule(moduleId=mid, source=WaitGROp(wait_gr_counts=counts))
-
-        def _gr(mid):
-            return EmittedModule(moduleId=mid, source=SimpleNamespace(kind='gr'))
-
-        def _sync(mid):
-            return EmittedModule(moduleId=mid, source=SyncOp())
-
-        # slot0: [wgr(0,zero), gr(1)]; slot1: [sync(2)]
-        # initial_settled=True: wgr dominated; gr unsettles; sync not dominated
-        sched = [[
-            [_wgr(0), _gr(1)],
-            [_sync(2)],
-        ]]
-        LogicalScheduler._drop_redundant_exit_syncs_sched(sched, initial_settled=True)
-        assert [em.moduleId for em in sched[0][0]] == [1]
-        assert [em.moduleId for em in sched[0][1]] == [2]
-
-    def test_exit_syncs_requires_settled_initial_state_for_drop(self):
-        """initial_settled controls whether the first zero wait_gr is dominated."""
-        def _wgr(mid, all_zero=True):
-            counts = WaitGRCounts() if all_zero else WaitGRCounts(A=1)
-            return EmittedModule(moduleId=mid, source=WaitGROp(wait_gr_counts=counts))
-
-        def _sync(mid):
-            return EmittedModule(moduleId=mid, source=SyncOp())
-
-        # With initial_settled=False: opening not dropped
-        sched_f = [[[_wgr(0), _sync(1)]]]
-        LogicalScheduler._drop_redundant_exit_syncs_sched(sched_f, initial_settled=False)
-        assert [em.moduleId for em in sched_f[0][0]] == [0, 1]
-
-        # With initial_settled=True: opening dropped
-        sched_t = [[[_wgr(0), _sync(1)]]]
-        LogicalScheduler._drop_redundant_exit_syncs_sched(sched_t, initial_settled=True)
-        assert sched_t[0][0] == []
-
-    def test_exit_syncs_keeps_wait_gr_when_gr_in_flight(self):
-        """A non-zero wait_gr keeps everything that follows it, since vm is unsettled."""
-        def _wgr(mid, all_zero=True):
-            counts = WaitGRCounts() if all_zero else WaitGRCounts(A=1)
-            return EmittedModule(moduleId=mid, source=WaitGROp(wait_gr_counts=counts))
-
-        def _sync(mid):
-            return EmittedModule(moduleId=mid, source=SyncOp())
-
-        # Non-zero wgr(0), sync(1): nothing dominated regardless of initial_settled
-        sched = [[[_wgr(0, all_zero=False), _sync(1)]]]
-        LogicalScheduler._drop_redundant_exit_syncs_sched(sched, initial_settled=False)
-        assert [em.moduleId for em in sched[0][0]] == [0, 1]
 
     def test_reads_behind_vmem_wait_needs_a_bounded_wait_then_a_barrier(self):
         from rocisa.code import Label
